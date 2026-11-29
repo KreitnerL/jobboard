@@ -124,6 +124,11 @@
         "icon": "$(symbol-color)"
       },
       {
+        "command": "jobboard.resourcesIcon",
+        "title": "Node Icon Shows…",
+        "icon": "$(symbol-color)"
+      },
+      {
         "command": "jobboard.resourcesNodeDetails",
         "title": "Node Details: Resources or Jobs…",
         "icon": "$(list-selection)"
@@ -210,6 +215,11 @@
           "command": "jobboard.resourcesNodeDetails",
           "when": "view == jobboard.resources",
           "group": "navigation@0"
+        },
+        {
+          "command": "jobboard.resourcesIcon",
+          "when": "view == jobboard.resources",
+          "group": "navigation@1"
         },
         {
           "command": "jobboard.refreshResources",
@@ -630,6 +640,26 @@
             "One list of all nodes."
           ],
           "description": "How the Cluster view groups the nodes (also with the button in the view's title bar). Empty sections are never shown."
+        },
+        "jobboard.resourcesIcon": {
+          "type": "string",
+          "enum": [
+            "worst",
+            "best",
+            "gpu",
+            "cpu",
+            "ram"
+          ],
+          "default": "worst",
+          "order": 21,
+          "enumDescriptions": [
+            "The fullest of CPU, RAM and GPU.",
+            "The emptiest of CPU, RAM and GPU.",
+            "GPU; nodes without GPUs: the fuller of CPU and RAM.",
+            "CPU cores only.",
+            "RAM only."
+          ],
+          "markdownDescription": "What the color of a node's icon in the Resources view shows (also with the button in the view's title bar): green up to 20% used or reserved, orange up to 80%, red above. The larger of used and reserved counts; a GPU counts the larger of its utilization and VRAM in use. Each resource also has its own light."
         },
         "jobboard.clusterIcon": {
           "type": "string",

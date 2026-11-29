@@ -1555,6 +1555,7 @@ def resources(rows: list[dict]) -> dict:
                              "mem": max(0, node["mem"] - sum(m.get("mem") or 0 for m in members)),
                              "vram": max(0, sum(g["vram"] for g in gpus) - sum(m.get("vram") or 0 for m in members))
                              if gpus else None}
+        node["held"] = _held(node, members, slurm_reserved)
         nodes.append(node)
 
     result = {"time": now, "interval_s": interval, "nodes": nodes}
@@ -1565,6 +1566,22 @@ def resources(rows: list[dict]) -> dict:
     except OSError:
         pass
     return result
+
+
+def _held(node: dict, members: list[dict], slurm_reserved: dict) -> dict:
+    """What a new job cannot have of the node: each of our jobs counts the larger of what it uses and what it reserved;
+    everything else counts the larger of what other users' Slurm jobs hold and what it uses."""
+    mine_slurm = {k: sum((m["reserved"] or {}).get(k) or 0 for m in members
+                         if (m["reserved"] or {}).get("source") == "slurm") for k in ("cpus", "mem", "gpus")}
+    held = {}
+    for key, used_key in (("cpus", "cpu"), ("mem", "mem"), ("gpus", None)):
+        mine = sum(max((m.get(used_key) or 0) if used_key else 0, (m["reserved"] or {}).get(key) or 0) for m in members)
+        others_reserved = max(0, slurm_reserved[key] - mine_slurm[key])
+        others_used = 0
+        if used_key and node.get(used_key) is not None:
+            others_used = max(0, node[used_key] - sum(m.get(used_key) or 0 for m in members))
+        held[key] = mine + max(others_reserved, others_used)
+    return held
 
 
 def job_reservation(row: dict, slurm: dict | None, limits: dict | None) -> dict | None:
@@ -2872,22 +2889,19 @@ def cmd_res(args) -> int:
         print(f"\n{node['host']}{' (this machine)' if node.get('local') else ''}{coarse}")
         cpu = f"{node['cpu']:.1f}" if node.get("cpu") is not None else "?"
         jobs_note = lambda flag: " (your jobs; Slurm reports less)" if node.get(flag) else ""
-        if node.get("coarse"):  # a Slurm node: reserved first, a reserved core is not free whatever the load says
-            print(f"  CPU    reserved {reserved['cpus']:>4g} / {node.get('cpus') or '?'} cores   used {cpu}"
-                  f"{jobs_note('cpu_from_jobs')}")
-            print(f"  RAM    reserved {fmt_bytes(reserved['mem']):>4} / {fmt_bytes(node.get('mem_total'))}   used "
-                  f"{fmt_bytes(node.get('mem'))}{jobs_note('mem_from_jobs')}")
-        else:
-            print(f"  CPU    {cpu:>6} / {node.get('cpus') or '?'} cores   reserved {reserved['cpus']:g}")
-            print(f"  RAM    {fmt_bytes(node.get('mem')):>6} / {fmt_bytes(node.get('mem_total'))}   reserved "
-                  f"{fmt_bytes(reserved['mem'])}")
+        # taken first: per job the larger of used and reserved; CPUs are hardware threads, as Slurm counts them
+        held = node.get("held") or reserved
+        print(f"  CPU    taken {held['cpus']:>4.1f} / {node.get('cpus') or '?'} CPUs   reserved {reserved['cpus']:g}"
+              f"   used {cpu}{jobs_note('cpu_from_jobs')}")
+        print(f"  RAM    taken {fmt_bytes(held['mem']):>4} / {fmt_bytes(node.get('mem_total'))}   reserved "
+              f"{fmt_bytes(reserved['mem'])}   used {fmt_bytes(node.get('mem'))}{jobs_note('mem_from_jobs')}")
         for gpu in node.get("gpus") or []:
             print(f"  GPU{gpu['index']}   {gpu['util']:5.0f}%   vram {fmt_bytes(gpu['vram'])} / {fmt_bytes(gpu['vram_total'])}"
                   f"   {gpu['name']}")
         if node.get("gpu_count"):
             why = "" if node.get("gpus") else (" (not measured: no job holds a GPU)" if node.get("local")
                                                 else " (utilization not available)")
-            print(f"  GPUs   reserved {reserved['gpus']:g} / {node['gpu_count']}{why}")
+            print(f"  GPUs   taken {(node.get('held') or reserved)['gpus']:g} / {node['gpu_count']}{why}")
         for job in node["jobs"]:
             r = job["reserved"] or {}
             pair = (lambda used, rsv, fmt: f"{fmt(used) if used is not None else '?'}"
@@ -2940,8 +2954,17 @@ def cmd_cluster(args) -> int:
         held = max(node.get(f"{key}_alloc") or 0, (node.get("used") or {}).get(key) or 0)
         return f"{fmt(held)}/{fmt(node[key]) if node.get(key) is not None else '?'}"
 
+    def held_sum(nodes, key):
+        return sum(max(n.get(f"{key}_alloc") or 0, (n.get("used") or {}).get(key) or 0) for n in nodes)
+
     for title, nodes in sections:
-        print(f"\n{title}")
+        up = [n for n in nodes if n.get("available")]
+        total = {key: sum(n.get(key) or 0 for n in up) for key in ("cpus", "mem", "gpus")}
+        summary = [f"{len(up)}/{len(nodes)} nodes up", f"CPU {held_sum(up, 'cpus'):.0f}/{total['cpus']:.0f}",
+                   f"RAM {fmt_bytes(held_sum(up, 'mem'))}/{fmt_bytes(total['mem'])}"]
+        if total["gpus"]:
+            summary.append(f"GPU {held_sum(up, 'gpus'):g}/{total['gpus']:g}")
+        print(f"\n{title}: {' · '.join(summary)}")
         for node in nodes:
             gpus = (f"GPU {pair(node, 'gpus', lambda v: f'{v:g}')} {','.join(node['gpu_types'])}".rstrip()
                     if node.get("gpus") else "")
@@ -3386,7 +3409,7 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--stages", help="planned stage names, comma-separated (shown before they are reached)")
         p.add_argument("--stage-at", action="append", metavar="NAME=REGEX",
                        help="stage NAME starts at the first log line matching REGEX (for programs without markers)")
-        p.add_argument("--cpus", type=float, help="CPU cores budgeted for the job (shown as reserved; not enforced)")
+        p.add_argument("--cpus", type=float, help="CPUs (hardware threads) budgeted for the job (shown as reserved; not enforced)")
         p.add_argument("--mem", help="RAM budgeted for the job, e.g. 20G (shown as reserved; not enforced)")
         p.add_argument("--gpus", type=float, help="GPUs budgeted for the job (shown as reserved; not enforced)")
         p.add_argument("--pool", help="join this pool (id or name; created if there is none): a worker of a list "

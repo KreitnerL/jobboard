@@ -1349,3 +1349,17 @@ def test_partition_access_respects_partition_bound_associations(tmp_path, monkey
     assert (access["gpu"]["access"], access["gpu"]["account"]) == (True, "gpuproj")
     assert (access["other"]["access"], access["other"]["source"]) == (False, "assoc")
     assert "limited to" in access["other"]["why"]
+
+
+def test_held_counts_each_job_at_the_larger_of_used_and_reserved():
+    members = [
+        {"cpu": 36.0, "mem": 30e9, "reserved": {"cpus": 24, "mem": None, "gpus": None, "source": "budget"}},
+        {"cpu": 1.0, "mem": 2e9, "reserved": {"cpus": 4, "mem": 100e9, "gpus": 1, "source": "slurm"}},
+        {"cpu": 0.5, "mem": 1e9, "reserved": None},
+    ]
+    node = {"cpu": 40.0, "mem": 40e9}  # 2.5 CPUs and 7 GB used outside our jobs
+    slurm_reserved = {"cpus": 10, "mem": 120e9, "gpus": 1}  # others' Slurm jobs: 6 CPUs, 20 GB, no GPU
+    held = jobrun_module._held(node, members, slurm_reserved)
+    assert held["cpus"] == 36 + 4 + 0.5 + 6
+    assert held["mem"] == 30e9 + 100e9 + 1e9 + 20e9
+    assert held["gpus"] == 1

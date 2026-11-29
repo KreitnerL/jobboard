@@ -341,22 +341,25 @@ Waiting is separate from running: if the waiting shell dies, the job keeps runni
 ## Resources
 
 The **Resources** panel (and `jobrun res`) shows what your jobs use: this machine and every node that runs one of
-them, with CPU, RAM, GPU and VRAM as **used / reserved**, per node and per job. Use it to size new jobs to what is
+them: per node how much CPU and RAM is **taken** of the total, per job how much of its reservation it **uses**, and
+GPU and VRAM use. A job takes the larger of what it uses and what it reserved. Use it to size new jobs to what is
 still free.
 
 ```
 ▾ workstation  this machine · 4 jobs
-  ▾ CPU     ████░░░░░░ 24 / 64 cores · 2 reserved
+  ▾ CPU     ██░░░░░░░░ 10.2 / 64 CPUs
       tuning s4103         7.8 · no budget
       train unet           ██░░░░ 0.7 / 2
       other                0.4
-  ▸ RAM     ███░░░░░░░ 83.7G / 252G · 296G reserved
+  ▸ RAM     ████████░░ 196G / 252G
   ▸ GPU 0   ███████░░░ 69% · VRAM 2.97G / 48G
 ```
 
 - **Give each job a budget**, so the panel knows what it has reserved. Slurm jobs have their allocation; for others,
   print `JOBRUN_BUDGET cpus=12 mem=96G gpus=1` from the program, or pass `jobrun run --cpus 8 --mem 20G --gpus 1`.
   A `systemd-run --scope -p MemoryMax=…` limit counts too.
+- Traffic lights for each node and resource: 🟢 up to 20% taken, 🟠 up to 80%, 🔴 above. The palette button picks
+  what a node's light shows (`jobboard.resourcesIcon`).
 - It measures only while the panel is visible (every 15 s, `jobboard.resourceSeconds`) and never wakes an idle GPU.
   Other nodes are seen through Slurm: their CPU and RAM use is coarse, their GPU use unknown.
 - The title bar filters the rows, and switches between CPU/RAM/GPU rows and a plain job list per node
@@ -367,7 +370,7 @@ still free.
 <img src="docs/cluster.png" width="700" alt="The Cluster panel: partitions with their nodes, each node's CPU, RAM and GPU allocation in columns with traffic lights, and node2 expanded to its jobs with owner, allocation, time limit and end, and a queued job with its expected start">
 
 The **Cluster** panel (collapsed by default; and `jobrun cluster`) shows every Slurm node and this machine, grouped
-by partition, with the CPU cores, RAM and GPUs allocated of the total and a traffic light for each: 🟢 up to 20%,
+by partition, with the CPUs, RAM and GPUs allocated of the total and a traffic light for each: 🟢 up to 20%,
 🟠 up to 80%, 🔴 above. Use it to see where a new job fits, and when resources free up.
 
 - Expand a node to see its jobs (owner, allocation, time limit, end) and the queued jobs Slurm plans for it, with
@@ -420,7 +423,7 @@ The **VS Code settings** (search for "Job Board") cover the dashboard:
 | `resourcesNodeDetails` · `clusterNodeDetails` | resources · resources | Expanding a node in that view shows `resources` (CPU, RAM, GPU rows with the jobs below) or `jobs` (the jobs directly; the node's row shows the resources) |
 | `clusterSeconds` | 30 | How often the Cluster view refreshes while it is expanded; 0: only with its refresh button |
 | `clusterGroupBy` | sharedPartitions | `sharedPartitions`, `partitions`, `gpuType` or `none` (see [Cluster](#cluster)) |
-| `clusterIcon` | worst | What a node's icon color shows: `worst`, `best`, `gpu`, `cpu` or `ram` |
+| `resourcesIcon` · `clusterIcon` | worst · worst | What a node's icon color shows in that view: `worst`, `best`, `gpu`, `cpu` or `ram` |
 | `clusterShowNoAccess` · `clusterPartitionAccess` | on · {} | Show nodes you cannot use (with a lock); per-partition corrections, e.g. `{"gpu": true}` |
 | `clusterAssumeAccountPartitions` | on | Where nothing better is known, a partition named after a Slurm account admits only that account |
 | `updateWhileUnfocused` | off | Keep redrawing while VS Code is not focused (e.g. on a second monitor) |
