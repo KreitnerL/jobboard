@@ -119,6 +119,16 @@
         "icon": "$(list-tree)"
       },
       {
+        "command": "jobboard.copySrun",
+        "title": "Copy srun Command",
+        "icon": "$(terminal)"
+      },
+      {
+        "command": "jobboard.copySbatch",
+        "title": "Copy sbatch Header",
+        "icon": "$(file-code)"
+      },
+      {
         "command": "jobboard.clusterIcon",
         "title": "Node Icon Shows…",
         "icon": "$(symbol-color)"
@@ -249,6 +259,16 @@
       ],
       "view/item/context": [
         {
+          "command": "jobboard.copySbatch",
+          "when": "view == jobboard.cluster && viewItem =~ /^cluster-(node|group|job)$/",
+          "group": "slurm@1"
+        },
+        {
+          "command": "jobboard.copySrun",
+          "when": "view == jobboard.cluster && viewItem =~ /^cluster-(node|group|job)$/",
+          "group": "slurm@2"
+        },
+        {
           "command": "jobboard.openLog",
           "when": "view == jobboard.jobs && viewItem =~ /^job-/",
           "group": "inline@1"
@@ -335,6 +355,14 @@
         }
       ],
       "commandPalette": [
+        {
+          "command": "jobboard.copySrun",
+          "when": "false"
+        },
+        {
+          "command": "jobboard.copySbatch",
+          "when": "false"
+        },
         {
           "command": "jobboard.openLog",
           "when": "false"

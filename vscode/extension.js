@@ -1281,6 +1281,7 @@ class ClusterProvider {
     const item = new vscode.TreeItem(group.label, vscode.TreeItemCollapsibleState.Expanded);
     item.id = `cluster:${group.key}`;
     item.clusterGroup = group;
+    if (group.nodes.some(n => n.partitions.length)) item.contextValue = 'cluster-group';
     const up = group.nodes.filter(n => n.available);
     const closed = group.nodes.filter(n => !n.usable).length;
     // allocated / total over the nodes that are up, like each node's own columns
@@ -1341,6 +1342,7 @@ class ClusterProvider {
     const item = new vscode.TreeItem(node.name, expandable ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.None);
     item.id = `cluster-node:${node.name}`;
     item.clusterNode = node;
+    if (node.partitions.length) item.contextValue = 'cluster-node';
     // large: the node's light stands above its resources' small ones
     // a node you cannot use keeps its load color, as a lock instead of a disc
     item.iconPath = node.available ? lightIcon(light(iconFraction(fractions(node), config().get('clusterIcon')))[1], node.usable ? 'large' : 'lock')
@@ -1415,7 +1417,7 @@ class ClusterProvider {
     // below a resource row (jobboard.clusterNodeDetails = resources) every cell is left-aligned text; the job list
     // of jobboard.clusterNodeDetails = jobs right-aligns the numbers
     const amount = job => {
-      if (resource === 'cpus') return [`${cores(job.cpus)} cores`];
+      if (resource === 'cpus') return [`${cores(job.cpus)} CPUs`];
       if (resource === 'mem') return [bytes(job.mem)];
       if (resource === 'gpus') return [`${cores(job.gpus)} GPU`];
       if (resource === 'queued') return [allocText(job)];
@@ -1430,6 +1432,8 @@ class ClusterProvider {
         (job.started ? `\nstarted: ${new Date(job.started * 1000).toLocaleString()}` : '') +
         (job.ends ? `\nends at the latest: ${new Date(job.ends * 1000).toLocaleString()}` : '');
       item.iconPath = new vscode.ThemeIcon(job.mine ? 'account' : 'person', job.mine ? new vscode.ThemeColor('charts.blue') : undefined);
+      item.clusterJob = job;
+      item.contextValue = 'cluster-job';
       items.push(item);
       rows.push([job.user, ...amount(job), `limit ${limitText(job.time_limit_s)}`, job.ends ? `ends ${clock(job.ends)}` : '']);
     }
@@ -1441,6 +1445,8 @@ class ClusterProvider {
         (job.expected_start ? `\nexpected start: ${new Date(job.expected_start * 1000).toLocaleString()} (Slurm's estimate)` : '') +
         (job.reason ? `\nwhy queued: ${job.reason}` : '');
       item.iconPath = new vscode.ThemeIcon('clock', new vscode.ThemeColor(job.mine ? 'charts.blue' : 'charts.yellow'));
+      item.clusterJob = job;
+      item.contextValue = 'cluster-job';
       items.push(item);
       rows.push([job.user, ...amount(job),
         `limit ${limitText(job.time_limit_s)}`, job.expected_start ? `start ~${clock(job.expected_start)}` : 'queued',
@@ -1455,6 +1461,111 @@ class ClusterProvider {
     grid(rows, resource ? [] : ['', '  ', ' ', '  ']).forEach((text, i) => { items[i].description = text; });
     return alignLabels(items);
   }
+}
+
+// ---------------------------------------------------------------- srun / sbatch templates
+// Right-click a node, a group or a job in the Cluster view: an srun command or an sbatch header that asks for it, with
+// placeholder resources (a node or group) or the job's own (a job). Partitions you cannot use are left out; the
+// account is the one the partition needs (jobrun's access verdict or jobboard.clusterPartitionAccess).
+
+const PLACEHOLDER = { cpus: 4, mem: 16 * 2 ** 30, gpus: 1, time: '4:00:00' };
+
+// Slurm's --mem wants a whole number with a unit
+function slurmMem(value) {
+  const mib = Math.ceil(value / 2 ** 20);
+  return mib % 1024 === 0 ? `${mib / 1024}G` : `${mib}M`;
+}
+
+// What a request needs for some nodes: the partitions to submit to (usable first; one account for all) and the
+// largest free amounts on one of them, for the comments.
+function slurmTarget(partitionsByName, nodes) {
+  const parts = [...new Set(nodes.flatMap(n => n.partitions))].map(name => partitionsByName.get(name)).filter(Boolean);
+  const usable = parts.filter(p => p.usable);
+  const account = p => (p.usable && !p.overridden && p.account) || null;
+  // one --account for the whole request: the partitions that need the same account as the default partition, or
+  // the first usable one
+  const first = usable.find(p => p.default) || usable[0];
+  const chosen = first ? usable.filter(p => account(p) === account(first)) : parts;
+  const names = new Set(chosen.map(p => p.name));
+  const up = nodes.filter(n => n.available && n.partitions.some(name => names.has(name)));
+  const free = key => up.length ? Math.max(...up.map(n => Math.max(0, (n[key] || 0) - held(n, key)))) : 0;
+  const limits = chosen.map(p => p.time_limit_s).filter(v => v != null);
+  return {
+    partitions: chosen.map(p => p.name), account: first ? account(first) : null, usable: Boolean(first),
+    skipped: usable.filter(p => !names.has(p.name)).map(p => p.name),
+    gpus: up.some(n => n.gpus), free: { cpus: free('cpus'), mem: free('mem'), gpus: free('gpus') },
+    limit: limits.length ? Math.min(...limits) : null,
+  };
+}
+
+// [flag, value, comment] rows; a null value leaves the flag out
+function slurmOptions(provider, item) {
+  const data = provider.data || {};
+  provider.applyAccess();
+  const byName = new Map((data.partitions || []).map(p => [p.name, p]));
+  const notes = [];
+  if (item.clusterJob) {
+    const job = item.clusterJob;
+    const p = byName.get(job.partition);
+    return { what: `job ${job.slurm_id}`, notes, options: [
+      ['job-name', job.name, `copied from slurm job ${job.slurm_id} (${job.user})`],
+      ['partition', job.partition, ''],
+      // the account your own submission needs there, as for a node, not the job's (it may be its owner's)
+      ['account', p && p.usable && !p.overridden && p.account ? p.account : null, 'the partition needs it'],
+      ['nodes', job.nodes > 1 ? job.nodes : null, ''],
+      ['cpus-per-task', cores(job.cpus), job.nodes > 1 ? 'per node' : ''],
+      ['mem', slurmMem(job.mem), job.nodes > 1 ? 'per node' : ''],
+      ['gres', job.gpus ? `gpu:${cores(job.gpus)}` : null, job.nodes > 1 ? 'per node' : ''],
+      ['time', job.time_limit && job.time_limit !== 'UNLIMITED' ? job.time_limit : null,
+        p && p.time_limit_s != null ? `partition limit ${p.time_limit}` : ''],
+    ] };
+  }
+  const node = item.clusterNode;
+  const group = item.clusterGroup;
+  const nodes = node ? [node] : group.nodes.filter(n => n.partitions.length);
+  const target = slurmTarget(byName, nodes);
+  if (!target.usable) notes.push(`you have no access to ${node ? node.name : group.label} (Cluster view)`);
+  if (target.skipped.length) notes.push(`also possible with another account: ${target.skipped.join(', ')}`);
+  // a GPU-model group asks for that model
+  const model = group && group.key.startsWith('gpu:') && nodes.every(n => n.gpu_types.length === 1) ? nodes[0].gpu_types[0] : null;
+  const where = node ? 'free on the node' : 'most free on one node';
+  return { what: node ? node.name : group.label, notes, options: [
+    ['job-name', 'my-job', ''],
+    ['partition', target.partitions.join(','), target.partitions.length > 1 ? 'Slurm picks the first that can start it' : ''],
+    ['account', target.account, 'the partition needs it'],
+    ['nodelist', node ? node.name : null, ''],
+    ['cpus-per-task', PLACEHOLDER.cpus, `${where}: ${cores(target.free.cpus)}`],
+    ['mem', slurmMem(PLACEHOLDER.mem), `${where}: ${bytes(target.free.mem)}`],
+    ['gres', target.gpus ? `gpu:${model ? `${model}:` : ''}${PLACEHOLDER.gpus}` : null, `${where}: ${cores(target.free.gpus)}`],
+    ['time', PLACEHOLDER.time, target.limit != null ? `limit ${duration(target.limit)}` : 'no limit'],
+  ] };
+}
+
+function slurmText(provider, item, kind) {
+  const { what, notes, options } = slurmOptions(provider, item);
+  // srun goes through the shell; sbatch reads its #SBATCH lines itself and takes double quotes only
+  const quote = kind === 'srun'
+    ? value => /[\s'"$`\\]/.test(String(value)) ? `'${String(value).replace(/'/g, `'\\''`)}'` : String(value)
+    : value => /\s/.test(String(value)) ? `"${String(value).replace(/"/g, '')}"` : String(value);
+  const set = options.filter(([, value]) => value != null && value !== '').map(([flag, value, comment]) => [flag, quote(value), comment]);
+  if (kind === 'srun') {
+    return [...notes.map(n => `# ${n}`), `srun ${set.map(([flag, value]) => `--${flag}=${value}`).join(' ')} --pty bash`].join('\n');
+  }
+  const width = Math.max(...set.map(([flag, value]) => `#SBATCH --${flag}=${value}`.length));
+  return ['#!/bin/bash', ...notes.map(n => `# ${n}`),
+    ...set.map(([flag, value, comment]) => {
+      const line = `#SBATCH --${flag}=${value}`;
+      return comment ? `${line}${' '.repeat(width - line.length)}  # ${comment}` : line;
+    }),
+    '#SBATCH --output=%x-%j.out', '', `# ${item.clusterJob ? 'the job\'s command' : 'your command'}`, ''].join('\n');
+}
+
+async function copySlurm(provider, item, kind) {
+  if (!item || !provider.data) return;
+  const text = slurmText(provider, item, kind);
+  await vscode.env.clipboard.writeText(text);
+  const { what } = slurmOptions(provider, item);
+  vscode.window.setStatusBarMessage(`$(clippy) ${kind === 'srun' ? 'srun command' : 'sbatch header'} for ${what} copied`, 4000);
 }
 
 async function pickSetting(key, options, title) {
@@ -1555,6 +1666,8 @@ function activate(context) {
     vscode.commands.registerCommand('jobboard.clusterGroupBy', () => pickSetting('clusterGroupBy', CLUSTER_GROUPINGS, 'Group nodes by')),
     vscode.commands.registerCommand('jobboard.resourcesNodeDetails', () => pickSetting('resourcesNodeDetails', NODE_DETAILS, 'Resources: expanding a node shows')),
     vscode.commands.registerCommand('jobboard.clusterNodeDetails', () => pickSetting('clusterNodeDetails', NODE_DETAILS, 'Cluster: expanding a node shows')),
+    vscode.commands.registerCommand('jobboard.copySrun', item => copySlurm(cluster, item, 'srun')),
+    vscode.commands.registerCommand('jobboard.copySbatch', item => copySlurm(cluster, item, 'sbatch')),
     vscode.commands.registerCommand('jobboard.clusterIcon', () => pickSetting('clusterIcon', CLUSTER_ICONS, "Cluster: a node's icon color shows")),
     vscode.commands.registerCommand('jobboard.resourcesIcon', () => pickSetting('resourcesIcon', CLUSTER_ICONS, "Resources: a node's icon color shows")),
     vscode.workspace.onDidChangeConfiguration(async event => {

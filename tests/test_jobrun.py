@@ -1186,6 +1186,7 @@ def test_cluster_lists_nodes_partitions_and_their_jobs(tmp_path, monkeypatch):
     assert not gpu2["available"] and ws["available"] and ws["local"] and ws["used"]["cpus"] == 3.0
     big, spread = gpu1["jobs"]
     assert (big["name"], big["user"], big["mine"], big["time_limit_s"]) == ("train | big", "alice", False, 86400)
+    assert big["account"] == "lab"  # the Cluster view copies it into an sbatch header
     assert (spread["mine"], spread["cpus"], spread["gpus"], spread["nodes"]) == (True, 8, 1, 2)  # half on each node
     assert [j["name"] for j in gpu2["jobs"]] == ["spread"]
     queued = gpu1["pending"]  # a queued job appears only on the node the scheduler planned for it
@@ -1363,3 +1364,4 @@ def test_held_counts_each_job_at_the_larger_of_used_and_reserved():
     assert held["cpus"] == 36 + 4 + 0.5 + 6
     assert held["mem"] == 30e9 + 100e9 + 1e9 + 20e9
     assert held["gpus"] == 1
+

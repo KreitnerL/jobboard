@@ -1764,7 +1764,7 @@ def _cluster_slurm() -> dict:
         if not hosts:
             continue
         alloc = _tres(tres)
-        job = {"slurm_id": job_id, "name": name, "user": user, "partition": partition, "state": state,
+        job = {"slurm_id": job_id, "name": name, "user": user, "partition": partition, "account": account, "state": state,
                "nodes": len(hosts), "cpus": int(alloc.get("cpu", 0)) / len(hosts),
                "mem": (_size(alloc.get("mem"), "M") or 0) / len(hosts),
                "gpus": int(alloc.get("gres/gpu", 0)) / len(hosts),

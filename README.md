@@ -381,6 +381,9 @@ by partition, with the CPUs, RAM and GPUs allocated of the total and a traffic l
   7 days, from `scontrol` where users may run it, and else from an assumption: a partition named after a Slurm account
   admits only that account (`jobboard.clusterAssumeAccountPartitions`). Nothing is submitted to find out; correct a
   partition in `jobboard.clusterPartitionAccess`.
+- Right-click a node, a group or a job: **Copy sbatch Header** or **Copy srun Command** asks for that node or group,
+  with the partition and the `--account` it needs, placeholder resources and comments on what is free; for a job, its
+  own partition, resources and time limit (the account only if the partition needs one from you).
 - The title bar has a filter (node, job or user name, GPU model, partition), the choice between CPU/RAM/GPU rows and
   the job list of the screenshot (`jobboard.clusterNodeDetails`), the grouping and the rule for a node's light.
 - It is light on the Slurm controller: one `sinfo` and one `squeue` per refresh, shared by all windows for 10 s, every
