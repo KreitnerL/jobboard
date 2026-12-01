@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -869,6 +870,26 @@ def test_setup_leaves_foreign_files_alone(tmp_path):
     call("uninstall", "--yes")
     assert skill.read_text() == "my own skill\n" and (home / ".local" / "bin" / "jobrun").is_symlink()
     assert (home / ".claude" / "CLAUDE.md").read_text() == "# mine\nuse jobrun for long jobs\n"
+
+
+def test_setup_says_to_reload_after_installing_the_extension(tmp_path):
+    home, _ = _sandbox(tmp_path)
+    app = tmp_path / "app"
+    (app / "vscode").mkdir(parents=True)
+    shutil.copy(JOBRUN, app / "jobrun.py")
+    (app / "vscode" / "jobboard.vsix").write_text("not a real extension")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "code").write_text("#!/bin/sh\nexit 0\n")  # an editor that accepts every --install-extension
+    (bin_dir / "code").chmod(0o755)
+    env = {"HOME": str(home), "PATH": f"{bin_dir}:/usr/bin:/bin", "SHELL": "/bin/bash"}
+    out = subprocess.run([sys.executable, str(app / "jobrun.py"), "setup", "--yes"], capture_output=True, text=True,
+                         env=env, stdin=subprocess.DEVNULL)
+    assert out.returncode == 0, out.stderr
+    assert "extension: code" in out.stdout and "Developer: Reload Window" in out.stdout
+    out = subprocess.run([sys.executable, str(app / "jobrun.py"), "setup", "--yes", "--no-vscode"], capture_output=True,
+                         text=True, env=env, stdin=subprocess.DEVNULL)
+    assert "Reload Window" not in out.stdout
 
 
 def test_demo_starts_a_group(jobrun):

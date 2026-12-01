@@ -2215,6 +2215,7 @@ def cmd_setup(args) -> int:
     record = InstallRecord()
     done: list[str] = []
     missed: list[str] = []  # wanted but not done, repeated in the summary so it is not lost in the output
+    reload = False  # an extension was installed: open windows load it only after a reload
     scratch = data_dir() / "download"
     say(f"jobrun {VERSION} setup. Each step can be skipped; `jobrun uninstall` undoes everything it does.\n")
 
@@ -2280,7 +2281,8 @@ def cmd_setup(args) -> int:
             out = subprocess.run([editor, "--install-extension", str(vsix), "--force"], capture_output=True, text=True)
             if out.returncode == 0:
                 record.add({"kind": "extension", "editor": editor, "id": EXTENSION_ID})
-                done.append(f"extension: {editor} (reload the window; under Remote-SSH it is installed on this host)")
+                done.append(f"extension: {editor}{' (on this host, for Remote-SSH)' if os.environ.get('SSH_CONNECTION') else ''}")
+                reload = True
             else:
                 say(f"   {editor}: {(out.stderr or out.stdout).strip()[:300]}")
                 missed.append(f"extension: `{editor} --install-extension` failed (see above)")
@@ -2338,6 +2340,9 @@ def cmd_setup(args) -> int:
         say("\nNot done:")
         for line in missed:
             say(f"  {line}")
+    if reload:
+        say("\nReload VS Code to use the extension: in each open window run 'Developer: Reload Window' from the "
+            "Command Palette (Ctrl+Shift+P / Cmd+Shift+P).")
     say("\nTry it: `jobrun demo` starts a few short example jobs; watch them with `jobrun ls` or in the Jobs view.")
     return 0
 
