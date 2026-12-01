@@ -2430,10 +2430,14 @@ DEMO_JOBS = [
     ("demo: train model", ["--stages", "prepare,train,evaluate"], """
 import sys, time
 print("JOBRUN_BUDGET cpus=1 mem=1G", flush=True)
+ballast = b"x" * (128 * 2**20)  # some RAM to show in the Resources view
 for (name, idx, total, pause) in (("prepare", 1, 10, 0.6), ("train", 2, 60, 0.9), ("evaluate", 3, 20, 0.5)):
     print(f"JOBRUN_STAGE {name} {idx}/3", flush=True)
     for i in range(1, total + 1):
-        time.sleep(pause)
+        busy = time.time() + pause / 2  # about half a CPU, to show in the Resources view
+        while time.time() < busy:
+            pass
+        time.sleep(pause / 2)
         sys.stderr.write(f"\\r{name}: {i}/{total} [00:00<00:00, 1.00it/s]"); sys.stderr.flush()
     sys.stderr.write("\\n")
 print("done", flush=True)
@@ -2444,6 +2448,8 @@ print("JOBRUN_BUDGET cpus=2", flush=True)
 for trial in range(40):
     time.sleep(random.uniform(0.5, 2.5))
     print(f"Trial {trial} completed with value {random.random():.3f}", flush=True)
+    if trial == 12:
+        print("JOBRUN_EVENT warn trial 12 diverged (loss is NaN); the sweep goes on", flush=True)
 """),
     ("demo: report (waits for the model)", ["--after", "demo: train model"], """
 import time
@@ -2453,16 +2459,36 @@ for i in range(1, 6):
 """),
 ]
 
+# A pool: two workers that work through one list of 24 cases together, one JOBRUN_ITEM line per finished case.
+DEMO_POOL = ("demo: evaluation queue", 24, 2, """
+import random, sys, time
+worker, workers = int(sys.argv[1]), int(sys.argv[2])
+for case in range(worker, 24, workers):
+    time.sleep(random.uniform(3, 6))
+    print(f"JOBRUN_ITEM case {case:02d}", flush=True)
+""")
+
 
 def cmd_demo(args) -> int:
-    """Start a few short example jobs in one group: stages, a tqdm bar, counted lines, a dependency, budgets."""
+    """Start a few short example jobs in one group: stages, a tqdm bar, counted lines, a reported problem, a
+    dependency, budgets and a pool of two workers."""
     group = "jobrun demo"
     me = [sys.executable, str(Path(__file__).resolve())]
     for name, options, script in DEMO_JOBS:
         subprocess.run(me + ["run", "--group", group, "--name", name, *options, "--", sys.executable, "-c",
                              script.strip()], check=True, stdout=subprocess.DEVNULL)
-    print(f"Started {len(DEMO_JOBS)} demo jobs (about 2 minutes) in the group \"{group}\".\n"
-          "Watch them: the Jobs view in VS Code, `jobrun ls`, `jobrun res`.\n"
+    name, total, workers, script = DEMO_POOL
+    # a new pool on every run; its id, not its name, so the workers join this one
+    out = subprocess.run(me + ["pool", name, "--group", group, "--total", str(total)], check=True,
+                         capture_output=True, text=True).stdout
+    pool = out.split()[0]
+    for worker in range(workers):
+        subprocess.run(me + ["run", "--pool", pool, "--name", f"demo: worker {worker + 1}", "--cpus", "1", "--",
+                             sys.executable, "-c", script.strip(), str(worker), str(workers)],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    print(f"Started {len(DEMO_JOBS) + workers} demo jobs (about 2 minutes) in the group \"{group}\", two of them as "
+          "workers of one pool.\n"
+          "Watch them: the Jobs and Resources views in VS Code, `jobrun ls`, `jobrun res`.\n"
           f"Remove them afterwards: `jobrun rm --group \"{group}\"` (or the trash icon).")
     return 0
 

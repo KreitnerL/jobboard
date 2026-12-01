@@ -874,8 +874,11 @@ def test_setup_leaves_foreign_files_alone(tmp_path):
 def test_demo_starts_a_group(jobrun):
     out = jobrun("demo").stdout
     assert "jobrun demo" in out
-    group = [r for r in listing(jobrun)["jobs"] if r.get("group") == "jobrun demo"]
-    assert len(group) == len(jobrun_module.DEMO_JOBS)
+    jobs = listing(jobrun)["jobs"]
+    group = [r for r in jobs if r.get("group") == "jobrun demo"]
+    assert len(group) == len(jobrun_module.DEMO_JOBS) + 1  # the jobs and the pool
+    pool = next(r for r in group if r["kind"] == "pool")
+    assert len([r for r in jobs if r.get("pool") == pool["id"]]) == jobrun_module.DEMO_POOL[2]
 
 
 # ---------------------------------------------------------------- pools
