@@ -729,21 +729,21 @@ function grid(rows, seps = []) {
 // Pad the labels of sibling rows to the same width, so their descriptions start in one column.
 // Idempotent: rows that are drawn again (e.g. re-expanded) are not padded twice.
 function alignLabels(items) {
-  for (const item of items) item.label = withoutPadding(item.label);
-  const width = Math.max(0, ...items.map(item => textWidth(item.label)));
-  for (const item of items) item.label += spaces(width - textWidth(item.label));
+  for (const item of items) setLabel(item, withoutPadding(labelOf(item)));
+  const width = Math.max(0, ...items.map(item => textWidth(labelOf(item))));
+  for (const item of items) setLabel(item, labelOf(item) + spaces(width - textWidth(labelOf(item))));
   return items;
 }
 
 // ---------------------------------------------------------------- filter
-// The filter of the Resources and Cluster views (button in the title bar): only rows whose text (label, description
+// The filter of the Resources view (button in the title bar): only rows whose text (label, description
 // and tooltip: node, job, user, GPU model, partition, ...) contains the query, with the rows above them, expanded. A row
 // that matches itself keeps all its rows below (collapsed). The ids carry the query, so VS Code expands the rows anew
 // for each query instead of restoring what was expanded before.
 
 function rowText(item) {
   const tooltip = item.tooltip && typeof item.tooltip === 'object' ? item.tooltip.value : item.tooltip || '';
-  return `${item.label} ${item.description || ''} ${tooltip}`.replace(/[\u2007\u2008\s]+/g, ' ').toLowerCase();
+  return `${labelOf(item)} ${item.description || ''} ${tooltip}`.replace(/[\u2007\u2008\s]+/g, ' ').toLowerCase();
 }
 
 function expandable(item) {
@@ -799,15 +799,21 @@ function shortName(name, max = 26) {
 
 const right = text => ({ text, right: true });
 
-// What a node's children are in a view (jobboard.resourcesNodeDetails, jobboard.clusterNodeDetails): one row per
-// resource with the jobs below, or the jobs directly.
-function nodeDetails(view) {
-  return config().get(`${view}NodeDetails`) === 'jobs' ? 'jobs' : 'resources';
+// What a node's children are (jobboard.resourcesNodeDetails): one row per resource with the jobs below, or the jobs
+// directly.
+function nodeDetails() {
+  return config().get('resourcesNodeDetails') === 'jobs' ? 'jobs' : 'resources';
 }
 
-// ---------------------------------------------------------------- resources view
-// `jobrun res --json`: per node CPU, RAM, GPU, VRAM (means over the time since the last call), Slurm reservations
-// and per-job usage. Polled only while the view is visible, every jobboard.resourceSeconds.
+// A row label as text, also when it is a highlighted label ({ label, highlights }).
+function labelOf(item) {
+  return item.label && typeof item.label === 'object' ? item.label.label : item.label;
+}
+
+function setLabel(item, text) {
+  if (item.label && typeof item.label === 'object') item.label = { ...item.label, label: text };
+  else item.label = text;
+}
 
 function bytes(n) {
   if (n == null) return '?';
@@ -821,17 +827,16 @@ function cores(n) {
 
 const SOURCES = { slurm: 'Slurm allocation', budget: 'declared (JOBRUN_BUDGET line or --cpus/--mem/--gpus)', cgroup: 'cgroup limit (e.g. systemd-run MemoryMax)' };
 
-function resourceItem(id, label, fraction, text, tooltip, icon, children) {
-  const item = new vscode.TreeItem(label, children && children.length
-    ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.None);
+function resourceItem(id, label, fraction, text, tooltip, icon) {
+  const item = new vscode.TreeItem(label);
   item.id = id;
   item.description = fraction != null ? `${bar(fraction)} ${text}` : text;
   item.tooltip = tooltip || text;
   item.iconPath = typeof icon === 'string' ? new vscode.ThemeIcon(icon) : icon;
-  item.children = children || [];
   return item;
 }
 
+// A job jobrun measures: what it reserved, from where, and how its use is measured.
 function jobTooltip(job) {
   const r = job.reserved;
   return `${job.name} (${job.id})${job.group ? `\ngroup: ${job.group}` : ''}\n` +
@@ -845,19 +850,6 @@ function runningIcon(job) {
   return new vscode.ThemeIcon(running, new vscode.ThemeColor('charts.blue'));
 }
 
-// One job's share of a resource: used / reserved, with a bar of used against reserved when it has a reservation.
-function shareItem(id, job, used, reserved, fmt, extra) {
-  const item = new vscode.TreeItem(shortName(job.name));
-  item.id = id;
-  const usedText = !job.measured ? 'no data' : used == null ? '?' : fmt(used);
-  const fraction = job.measured && used != null && reserved ? used / reserved : null;
-  // grid cells, aligned with the job's siblings in getChildren
-  item.cells = [fraction != null ? bar(fraction, 6) : '', reserved != null ? `${usedText} / ${fmt(reserved)}` : `${usedText} · no budget`, extra || ''];
-  item.tooltip = jobTooltip(job);
-  item.iconPath = runningIcon(job);
-  return item;
-}
-
 function plainItem(id, label, description, tooltip, icon, cells) {
   const item = new vscode.TreeItem(label);
   item.id = id;
@@ -868,237 +860,33 @@ function plainItem(id, label, description, tooltip, icon, cells) {
   return item;
 }
 
-// used / reserved as two grid cells, e.g. "0.7" "/2"; "no data" for a job that could not be measured
-function usedOf(job, used, reserved, fmt) {
-  const text = !job.measured ? 'no data' : used == null ? '?' : fmt(used);
-  return [right(text), reserved != null ? `/${fmt(reserved)}` : ''];
-}
-
-// Resources: how much of a node's CPU, RAM and GPUs is taken (`held` from jobrun res: each of your jobs counts the
-// larger of what it uses and what it reserved, everything else the larger of others' Slurm allocations and its use);
-// a GPU counts the larger of its utilization and its VRAM in use.
-function resourceFractions(node) {
-  const held = taken(node);
+// From `jobrun res`: how much of a node's CPU, RAM and GPUs is taken (`held`: each of your jobs counts the larger of
+// what it uses and what it reserved, everything else the larger of others' Slurm allocations and its use); a GPU
+// counts the larger of its utilization and its VRAM in use.
+function resourceFractions(res) {
+  const held = taken(res);
   const of = (value, total) => total ? (value || 0) / total : null;
-  const gpus = (node.gpus || []).map(gpuFraction);
+  const gpus = (res.gpus || []).map(gpuFraction);
   const measured = gpus.length ? gpus.reduce((sum, v) => sum + v, 0) / gpus.length : 0;
   return {
-    cpus: of(held.cpus, node.cpus),
-    mem: of(held.mem, node.mem_total),
-    gpus: node.gpu_count ? Math.max((held.gpus || 0) / node.gpu_count, measured) : undefined,
+    cpus: of(held.cpus, res.cpus),
+    mem: of(held.mem, res.mem_total),
+    gpus: res.gpu_count ? Math.max((held.gpus || 0) / res.gpu_count, measured) : undefined,
   };
 }
 
-function taken(node) {
-  return node.held || node.reserved || { cpus: 0, mem: 0, gpus: 0 };
+function taken(res) {
+  return res.held || res.reserved || { cpus: 0, mem: 0, gpus: 0 };
 }
 
 function gpuFraction(gpu) {
   return Math.max(gpu.util / 100, gpu.vram_total ? gpu.vram / gpu.vram_total : 0);
 }
 
+const LIGHTS = [[0.2, '🟢', 'green'], [0.8, '🟠', 'orange'], [Infinity, '🔴', 'red']];
 const LIGHT_RULE = '🟢 up to 20% taken, 🟠 up to 80%, 🔴 above.';
 
-class ResourcesProvider {
-  constructor() {
-    this.emitter = new vscode.EventEmitter();
-    this.onDidChangeTreeData = this.emitter.event;
-    this.data = null;
-    this.error = null;
-    this.busy = false;
-    this.view = null;
-  }
-
-  visible() {
-    return this.view && this.view.visible && (vscode.window.state.focused || config().get('updateWhileUnfocused'));
-  }
-
-  async refresh(force = false) {
-    if (this.busy || !(force || this.visible())) return;
-    this.busy = true;
-    try {
-      this.data = JSON.parse(await jobrun(['res', '--json']));
-      this.error = null;
-    } catch (err) {
-      this.error = err.message;
-    } finally {
-      this.busy = false;
-    }
-    this.emitter.fire();
-  }
-
-  getTreeItem(element) {
-    return element;
-  }
-
-  getChildren(element) {
-    return filteredRows(this, element);
-  }
-
-  rows(element) {
-    if (!element) {
-      if (this.error) {
-        const item = new vscode.TreeItem(`jobrun res failed: ${this.error}`);
-        item.iconPath = new vscode.ThemeIcon('error');
-        item.tooltip = this.error;
-        return [item];
-      }
-      if (!this.data) return [new vscode.TreeItem('Measuring…')];
-      const nodes = this.data.nodes || [];
-      const items = nodes.map(node => this.nodeItem(node));
-      if (nodeDetails('resources') === 'jobs') {
-        grid(nodes.map(node => this.nodeCells(node))).forEach((text, i) => { items[i].description = text; });
-      }
-      return alignLabels(items);
-    }
-    if (element.node) return nodeDetails('resources') === 'jobs' ? this.jobRows(element.node) : alignLabels(this.nodeChildren(element.node));
-    const children = element.children || [];
-    const cells = children.filter(item => item.cells);
-    grid(cells.map(item => item.cells), ['', ' ', '  ']).forEach((text, i) => { cells[i].description = text; });
-    return alignLabels(children);
-  }
-
-  nodeItem(node) {
-    const item = new vscode.TreeItem(node.host, vscode.TreeItemCollapsibleState.Expanded);
-    item.id = `node:${node.host}`;
-    item.node = node;
-    const where = node.local ? 'this machine' : 'via Slurm';
-    item.description = `${where} · ${node.jobs.length} job${node.jobs.length === 1 ? '' : 's'}`;
-    item.tooltip = `${node.host} (${where})\nTaken: each of your jobs counts the larger of what it uses and what it reserved (Slurm allocation or budget); everything else the larger of other users' Slurm allocations and what it uses.\n` +
-      (nodeDetails('resources') === 'jobs' ? 'Each row: a job\'s used / reserved.\n' : 'Expand CPU, RAM or GPU to see each job\'s share: used / reserved.\n') +
-      `Means over the last ${duration(this.data.interval_s)}; RAM and VRAM are current.` +
-      (node.coarse ? '\nCPU and RAM use come from slurmd (load average, free memory) and lag by minutes; ' +
-        'when your jobs on the node measurably use more, their sum is shown instead.' : '') +
-      `\n${LIGHT_RULE}`;
-    item.iconPath = lightIcon(light(iconFraction(resourceFractions(node), config().get('resourcesIcon')))[1], 'large');
-    return item;
-  }
-
-  // jobboard.resourcesNodeDetails = jobs: the node's row carries the resources, one column each: taken / total;
-  // the job rows below show used / reserved.
-  nodeCells(node) {
-    const reserved = node.reserved || {};
-    const gpus = node.gpus || [];
-    const util = gpus.length ? gpus.reduce((sum, g) => sum + g.util, 0) / gpus.length : null;
-    const vram = gpus.length ? [gpus.reduce((s, g) => s + g.vram, 0), gpus.reduce((s, g) => s + g.vram_total, 0)] : null;
-    const f = resourceFractions(node);
-    const held = taken(node);
-    return [
-      node.local ? 'this machine' : 'via Slurm',
-      `${light(f.cpus)[0]} CPU`, right(cores(held.cpus)), `/${node.cpus || '?'}`,
-      `${light(f.mem)[0]} RAM`, right(bytes(held.mem)), `/${bytes(node.mem_total)}`,
-      node.gpu_count ? `${light(f.gpus)[0]} GPU` : '', node.gpu_count ? right(cores(held.gpus)) : '', node.gpu_count ? `/${node.gpu_count}` : '',
-      util != null ? `${Math.round(util)}%` : '', vram ? `VRAM ${bytes(vram[0])}/${bytes(vram[1])}` : '',
-      `${node.jobs.length} job${node.jobs.length === 1 ? '' : 's'}`,
-    ];
-  }
-
-  // jobboard.resourcesNodeDetails = jobs: one row per job with its used / reserved CPU, RAM and GPU, then everything else.
-  jobRows(node) {
-    const id = `node:${node.host}`;
-    const items = [], rows = [];
-    for (const job of node.jobs) {
-      const item = new vscode.TreeItem(shortName(job.name));
-      item.id = `${id}:job:${job.id}`;
-      item.tooltip = jobTooltip(job);
-      item.iconPath = runningIcon(job);
-      const r = job.reserved || {};
-      items.push(item);
-      rows.push(['CPU', ...usedOf(job, job.cpu, r.cpus, cores), 'RAM', ...usedOf(job, job.mem, r.mem, bytes),
-        job.gpu_util != null || job.vram || r.gpus ? 'GPU' : '',
-        job.gpu_util != null ? right(`${Math.round(job.gpu_util)}%`) : '', job.vram ? `VRAM ${bytes(job.vram)}` : '',
-        r.gpus ? `res. ${cores(r.gpus)}` : '', job.reserved ? '' : 'no budget']);
-    }
-    if (node.other) {
-      items.push(plainItem(`${id}:other`, 'other', '', 'Everything not started through jobrun: other users, Slurm jobs of others, the system.', 'person'));
-      rows.push(['CPU', right(cores(node.other.cpu)), '', 'RAM', right(bytes(node.other.mem)), '',
-        node.other.vram != null ? 'GPU' : '', '', node.other.vram != null ? `VRAM ${bytes(node.other.vram)}` : '', '', '']);
-    }
-    const others = ((node.slurm || {}).jobs || []).filter(job => !job.mine);
-    if (others.length) {
-      const sum = key => others.reduce((total, job) => total + job[key], 0);
-      items.push(plainItem(`${id}:slurm-others`, `Slurm jobs of others (${others.length})`, '',
-        [...new Set(others.map(job => job.user))].join(', '), 'organization'));
-      rows.push(['CPU', right(''), `res. ${cores(sum('cpus'))}`, 'RAM', right(''), `res. ${bytes(sum('mem'))}`,
-        sum('gpus') ? 'GPU' : '', '', '', sum('gpus') ? `res. ${cores(sum('gpus'))}` : '', '']);
-    }
-    grid(rows).forEach((text, i) => { items[i].description = text; });
-    return alignLabels(items);
-  }
-
-  nodeChildren(node) {
-    const id = `node:${node.host}`;
-    const reserved = node.reserved || { cpus: 0, mem: 0, gpus: 0 };
-    const others = ((node.slurm || {}).jobs || []).filter(job => !job.mine);
-    const othersReserved = key => others.reduce((total, job) => total + job[key], 0);
-    // per resource: the jobs that use it, then everything else
-    const rest = (key, used, fmt) => {
-      const items = [];
-      if (node.other && used != null) items.push(plainItem(`${id}:${key}:other`, 'other', fmt(used),
-        'Everything not started through jobrun: other users, Slurm jobs of others, the system.', 'person', ['', fmt(used), '']));
-      if (others.length && othersReserved(key === 'vram' ? 'gpus' : key)) {
-        const amount = fmt(othersReserved(key === 'vram' ? 'gpus' : key));
-        items.push(plainItem(`${id}:${key}:slurm-others`, `Slurm jobs of others (${others.length})`, `${amount} reserved`,
-          [...new Set(others.map(job => job.user))].join(', '), 'organization', ['', `${amount} reserved`, '']));
-      }
-      return items;
-    };
-    const jobs = node.jobs;
-    const cpuItems = [...jobs.map(job => shareItem(`${id}:cpu:${job.id}`, job, job.cpu, job.reserved && job.reserved.cpus, cores)),
-      ...rest('cpus', node.other && node.other.cpu, cores)];
-    const ramItems = [...jobs.map(job => shareItem(`${id}:ram:${job.id}`, job, job.mem, job.reserved && job.reserved.mem, bytes)),
-      ...rest('mem', node.other && node.other.mem, bytes)];
-    const gpuJobs = jobs.filter(job => job.gpu_util != null || job.vram || (job.reserved && job.reserved.gpus));
-    const gpuShare = job => {
-      const item = shareItem(`${id}:gpu:${job.id}`, job, null, null, cores);
-      const r = job.reserved && job.reserved.gpus;
-      item.cells = [job.gpu_util != null ? bar(job.gpu_util / 100, 6) : '',
-        [job.gpu_util != null ? `${Math.round(job.gpu_util)}%` : job.measured ? '' : 'no data', job.vram ? `VRAM ${bytes(job.vram)}` : '']
-          .filter(Boolean).join(' · '), r ? `${cores(r)} GPU reserved` : 'no GPU reserved'];
-      return item;
-    };
-    const f = resourceFractions(node);
-    const small = fraction => lightIcon(light(fraction)[1], 'small');
-    const held = taken(node);
-    const usedText = (used, fmt, fromJobs, measure) => `used now ${used != null ? fmt(used) : '?'} (${fromJobs ? 'your jobs on it' : measure})`;
-    const why = 'Taken: each of your jobs counts the larger of what it uses and what it reserved; everything else the ' +
-      'larger of what other users\' Slurm jobs hold and what it uses.';
-    // The node shows what is taken; each job below shows how much of its reservation it uses.
-    const items = [
-      resourceItem(`${id}:cpu`, 'CPU', f.cpus, `${cores(held.cpus)} / ${node.cpus || '?'} CPUs`,
-        `${why} CPUs are hardware threads, as Slurm counts them.\nReserved ${cores(reserved.cpus)}, ` +
-        usedText(node.cpu, cores, node.cpu_from_jobs, node.coarse ? 'slurmd\'s load average, minutes old' : 'measured') +
-        `.\n${LIGHT_RULE}`, small(f.cpus), cpuItems),
-      resourceItem(`${id}:ram`, 'RAM', f.mem, `${bytes(held.mem)} / ${bytes(node.mem_total)}`,
-        `${why}\nReserved ${bytes(reserved.mem)}, ` +
-        usedText(node.mem, bytes, node.mem_from_jobs, node.coarse ? 'slurmd\'s free memory, minutes old' : 'measured') +
-        `.\n${LIGHT_RULE}`, small(f.mem), ramItems),
-    ];
-    for (const gpu of node.gpus || []) {
-      items.push(resourceItem(`${id}:gpu${gpu.index}`, `GPU ${gpu.index}`, gpu.util / 100,
-        `${Math.round(gpu.util)}% · VRAM ${bytes(gpu.vram)} / ${bytes(gpu.vram_total)}`,
-        `${gpu.name}\nThe light shows the larger of utilization and VRAM in use.`, small(gpuFraction(gpu)),
-        [...gpuJobs.filter(job => !job.gpus || job.gpus.includes(gpu.index)).map(gpuShare),
-          ...rest('vram', node.other && node.other.vram, bytes)]));
-    }
-    if (node.gpu_count) {
-      const why = (node.gpus || []).length ? '' : node.local ? ' · not measured: no job holds a GPU' : ' · utilization not available';
-      items.push(resourceItem(`${id}:gpus`, 'GPUs', (held.gpus || 0) / node.gpu_count,
-        `${cores(held.gpus)} / ${node.gpu_count}${why}`,
-        node.local && !(node.gpus || []).length ? 'The GPU is queried only while one of your jobs has it open, so an idle GPU is never woken up.' : null,
-        small((held.gpus || 0) / node.gpu_count), (node.gpus || []).length ? [] : [...gpuJobs.map(gpuShare), ...rest('gpus', null, cores)]));
-    }
-    return items;
-  }
-}
-
-// ---------------------------------------------------------------- cluster view
-// `jobrun cluster --json`: every Slurm node and this machine, what is allocated of its CPUs, RAM and GPUs, and the jobs
-// on it. Collapsed by default; polled only while expanded and visible, every jobboard.clusterSeconds (0: by hand).
-
-const LIGHTS = [[0.2, '🟢', 'green'], [0.8, '🟠', 'orange'], [Infinity, '🔴', 'red']];
-
-// [emoji, color name] of a fraction allocated
+// [emoji, color name] of a fraction taken
 function light(fraction) {
   return fraction == null ? ['⚪', 'grey'] : LIGHTS.find(([limit]) => fraction <= limit + 1e-9).slice(1);
 }
@@ -1109,19 +897,26 @@ function lightIcon(color, size) {
   return { light: file('light'), dark: file('dark') };
 }
 
-// What a node holds of a resource: Slurm's allocation; on this machine the larger of that and what it uses, since
-// work started there outside Slurm reserves nothing.
+// What Slurm says a node holds of a resource: its allocation; on this machine the larger of that and what it uses,
+// since work started there outside Slurm reserves nothing.
 function held(node, key) {
   return Math.max(node[`${key}_alloc`] || 0, (node.used || {})[key] || 0);
 }
 
-function fractions(node) {
+// What the view shows as taken: on a node jobrun measures (one that runs your jobs, and this machine) its `held`,
+// which also counts what your jobs use beyond their reservation; elsewhere Slurm's allocation.
+function nodeHeld(node, key) {
+  return node.res ? taken(node.res)[key] || 0 : held(node, key);
+}
+
+function nodeFractions(node) {
+  if (node.res) return resourceFractions(node.res);
   const of = key => node[key] ? held(node, key) / node[key] : null;
   return { cpus: of('cpus'), mem: of('mem'), gpus: node.gpus ? of('gpus') : undefined };
 }
 
-// The fraction a node's icon shows (jobboard.clusterIcon, jobboard.resourcesIcon) of its resources' fractions;
-// GPUs count only on nodes that have them.
+// The fraction a node's icon shows (jobboard.resourcesIcon) of its resources' fractions; GPUs count only on nodes
+// that have them.
 function iconFraction(f, mode) {
   const all = [f.cpus, f.mem, f.gpus].filter(v => v != null);
   if (!all.length) return null;
@@ -1140,13 +935,13 @@ function allocText(job) {
   return [`${cores(job.cpus)} CPU`, bytes(job.mem), job.gpus ? `${cores(job.gpus)} GPU` : ''].filter(Boolean).join(' · ');
 }
 
-const CLUSTER_GROUPINGS = {
+const NODE_GROUPINGS = {
   sharedPartitions: 'Partitions with several nodes; the other nodes together',
   partitions: 'Every partition',
   gpuType: 'GPU model',
   none: 'No groups',
 };
-const CLUSTER_ICONS = {
+const NODE_ICONS = {
   worst: 'Fullest of CPU, RAM and GPU', best: 'Emptiest of CPU, RAM and GPU',
   gpu: 'GPU (nodes without GPUs: fuller of CPU and RAM)', cpu: 'CPU only', ram: 'RAM only',
 };
@@ -1155,41 +950,185 @@ const NODE_DETAILS = {
   jobs: 'The jobs directly; the node\'s row shows CPU, RAM and GPU',
 };
 // a node's resources: key in `jobrun cluster`, label, format, unit after the total
-const CLUSTER_RESOURCES = [['cpus', 'CPU', cores, ' CPUs'], ['mem', 'RAM', bytes, ''], ['gpus', 'GPU', cores, '']];
+const NODE_RESOURCES = [['cpus', 'CPU', cores, ' CPUs'], ['mem', 'RAM', bytes, ''], ['gpus', 'GPU', cores, '']];
 
-class ClusterProvider {
-  constructor() {
+// ---------------------------------------------------------------- jobs on a node
+// Every job on a node, each once: Slurm's running jobs (all users) with jobrun's measurement of yours, then the jobs
+// jobrun runs there outside Slurm. A jobrun job inside a Slurm allocation (e.g. `jobrun run` in an sbatch script)
+// is listed below that allocation.
+
+function nodeEntries(node) {
+  const runs = (node.res && node.res.jobs) || [];
+  const placed = new Set();
+  const entries = (node.jobs || []).map(job => {
+    const own = runs.filter(r => r.slurm_id != null && String(r.slurm_id) === String(job.slurm_id));
+    for (const r of own) placed.add(r.id);
+    const run = own.find(r => r.kind === 'slurm') || null;
+    return { key: `slurm:${job.slurm_id}`, slurm: job, run, inner: own.filter(r => r !== run), mine: job.mine || own.length > 0 };
+  });
+  entries.sort((a, b) => (a.slurm.ends || Infinity) - (b.slurm.ends || Infinity));
+  for (const r of runs) if (!placed.has(r.id)) entries.push({ key: `run:${r.id}`, slurm: null, run: r, inner: [], mine: true });
+  return entries;
+}
+
+// What jobrun measured of an entry: its own job, or the sum of the jobrun jobs inside its allocation.
+function measuredOf(entry) {
+  if (entry.run) return entry.run.measured ? entry.run : null;
+  const inner = entry.inner.filter(r => r.measured);
+  if (!inner.length) return null;
+  const sum = key => inner.some(r => r[key] != null) ? inner.reduce((total, r) => total + (r[key] || 0), 0) : null;
+  return { cpu: sum('cpu'), mem: sum('mem'), vram: sum('vram'), gpu_util: sum('gpu_util'), gpus: [...new Set(inner.flatMap(r => r.gpus || []))] };
+}
+
+// Whether an entry holds a resource: it reserved some, or uses some by jobrun's measurement.
+function holds(entry, key) {
+  const m = measuredOf(entry);
+  return reservedOf(entry, key) > 0 || Boolean(m && (key === 'cpus' ? m.cpu : key === 'mem' ? m.mem : m.vram || m.gpu_util));
+}
+
+// What an entry reserved of a resource: Slurm's allocation, or the budget of a jobrun job outside Slurm.
+function reservedOf(entry, key) {
+  if (entry.slurm) return entry.slurm[key];
+  const r = entry.run.reserved;
+  return r ? r[key] : null;
+}
+
+// An entry's amount of CPU or RAM as text: "used/reserved" for what jobrun measures (only "used" without a budget,
+// which the tooltip says), else the allocation.
+function amountText(entry, key) {
+  const fmt = key === 'mem' ? bytes : cores;
+  const reserved = reservedOf(entry, key);
+  const m = measuredOf(entry);
+  const used = m && (key === 'cpus' ? m.cpu : m.mem);
+  if (used != null) return reserved != null ? `${fmt(used)}/${fmt(reserved)}` : fmt(used);
+  if (entry.run && !entry.slurm) return entry.run.measured ? '?' : 'no data';
+  return reserved != null ? fmt(reserved) : '';
+}
+
+function gpuText(entry) {
+  const m = measuredOf(entry);
+  const reserved = reservedOf(entry, 'gpus');
+  return [reserved ? `${cores(reserved)} GPU` : '', m && m.gpu_util != null ? `${Math.round(m.gpu_util)}%` : '',
+    m && m.vram ? `VRAM ${bytes(m.vram)}` : ''].filter(Boolean).join(' · ');
+}
+
+function entryName(entry) {
+  return entry.run ? entry.run.name : entry.slurm.name || entry.slurm.slurm_id;
+}
+
+function entryTooltip(entry, node) {
+  const job = entry.slurm;
+  const share = job && job.nodes > 1 ? ` (its share on this node; ${job.nodes} nodes in total)` : '';
+  const slurm = job ? `${job.name} (slurm ${job.slurm_id}) — ${job.state.toLowerCase()}\nuser: ${job.user}\npartition: ${job.partition}\n` +
+    `allocated: ${allocText(job)}${share}\ntime limit: ${job.time_limit}` +
+    (job.started ? `\nstarted: ${new Date(job.started * 1000).toLocaleString()}` : '') +
+    (job.ends ? `\nends at the latest: ${new Date(job.ends * 1000).toLocaleString()}` : '') : '';
+  const run = entry.run ? jobTooltip(entry.run) : '';
+  const inner = entry.inner.length ? `jobrun jobs inside: ${entry.inner.map(r => r.name).join(', ')}` : '';
+  const how = entry.mine && (entry.run || entry.inner.length) ? 'Amounts: used/reserved.' : job ? 'Amounts: allocated by Slurm.' : '';
+  return [slurm, run, inner, how].filter(Boolean).join('\n\n') || node.name;
+}
+
+function entryItem(entry, node, idPrefix) {
+  const name = shortName(String(entryName(entry)));
+  const item = new vscode.TreeItem(name,
+    entry.inner.length ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.None);
+  item.id = `${idPrefix}:${entry.key}`;
+  item.tooltip = entryTooltip(entry, node);
+  item.iconPath = entry.run ? runningIcon(entry.run)
+    : new vscode.ThemeIcon(entry.mine ? 'account' : 'person', entry.mine ? new vscode.ThemeColor('charts.blue') : undefined);
+  if (entry.slurm) {
+    item.clusterJob = entry.slurm;
+    item.contextValue = 'cluster-job';
+  }
+  item.entry = entry;
+  item.owner = node;
+  return item;
+}
+
+// ---------------------------------------------------------------- resources view
+// One tree of nodes from `jobrun cluster --json` (every Slurm node and this machine: allocations, partitions,
+// access, every user's jobs), joined with `jobrun res --json` (what your jobs use against what they reserved, this
+// machine's GPUs) on the nodes that run your jobs. The scope (title bar) shows only the nodes with your jobs plus
+// this machine, or all nodes. Polled only while the view is visible, every jobboard.resourceSeconds.
+
+class ResourcesProvider {
+  constructor(state) {
     this.emitter = new vscode.EventEmitter();
     this.onDidChangeTreeData = this.emitter.event;
-    this.data = null;
+    this.state = state;
+    this.scope = state.get('resourcesScope') === 'mine' ? 'mine' : 'all';
+    this.cluster = null;  // jobrun cluster --json
+    this.res = null;  // jobrun res --json
+    this.data = null;  // the cluster's nodes, each with its `res` node
     this.error = null;
+    this.resError = null;
     this.busy = false;
     this.view = null;
+    vscode.commands.executeCommand('setContext', 'jobboard.resourcesScope', this.scope);
   }
 
   visible() {
     return this.view && this.view.visible && (vscode.window.state.focused || config().get('updateWhileUnfocused'));
   }
 
-  auto() {
-    return config().get('clusterSeconds') > 0;
+  setScope(scope) {
+    this.scope = scope;
+    this.state.update('resourcesScope', scope);
+    vscode.commands.executeCommand('setContext', 'jobboard.resourcesScope', scope);
+    this.describe();
+    this.emitter.fire();
+  }
+
+  describe() {
+    if (!this.view) return;
+    const scope = this.scope === 'all' ? 'all nodes' : 'your nodes';
+    this.view.description = this.cluster ? `${scope} · as of ${clock(this.cluster.time)}` : scope;
   }
 
   async refresh(force = false) {
     if (this.busy || !(force || this.visible())) return;
     this.busy = true;
     try {
-      this.data = JSON.parse(await jobrun(['cluster', '--json']));
-      this.error = null;
-    } catch (err) {
-      this.error = err.message;
+      const [cluster, res] = await Promise.allSettled([jobrun(['cluster', '--json']), jobrun(['res', '--json'])]);
+      const parse = result => {
+        if (result.status === 'rejected') throw result.reason;
+        return JSON.parse(result.value);
+      };
+      try {
+        this.cluster = parse(cluster);
+        this.error = null;
+      } catch (err) {
+        this.error = err.message;
+      }
+      try {
+        this.res = parse(res);
+        this.resError = null;
+      } catch (err) {
+        this.resError = err.message;
+      }
+      this.join();
     } finally {
       this.busy = false;
     }
-    if (this.view && this.data) {
-      this.view.description = `${this.auto() ? '' : 'manual refresh · '}as of ${clock(this.data.time)}`;
-    }
+    this.describe();
     this.emitter.fire();
+  }
+
+  // The cluster's nodes, each with jobrun's measurement of it (`res`); a host that runs your jobs but that Slurm
+  // does not list (e.g. another machine sharing the registry) gets a node of its own.
+  join() {
+    if (!this.cluster) return;
+    const measured = new Map(((this.res || {}).nodes || []).map(n => [n.host, n]));
+    const nodes = (this.cluster.nodes || []).map(n => ({ ...n, res: measured.get(n.name) || null }));
+    const listed = new Set(nodes.map(n => n.name));
+    for (const r of measured.values()) {
+      if (listed.has(r.host)) continue;
+      nodes.push({ name: r.host, partitions: [], state: 'up', available: true, local: r.local, cpus: r.cpus,
+        mem: r.mem_total, gpus: r.gpu_count || 0, gpu_types: [...new Set((r.gpus || []).map(g => g.name))],
+        cpus_alloc: 0, mem_alloc: 0, gpus_alloc: 0, jobs: [], pending: [], res: r });
+    }
+    this.data = { ...this.cluster, nodes };
   }
 
   getTreeItem(element) {
@@ -1202,25 +1141,32 @@ class ClusterProvider {
 
   rows(element) {
     if (!element) {
-      if (this.error) {
+      if (this.error && !this.data) {
         const item = new vscode.TreeItem(`jobrun cluster failed: ${this.error}`);
         item.iconPath = new vscode.ThemeIcon('error');
         item.tooltip = this.error;
         return [item];
       }
-      if (!this.data) return [new vscode.TreeItem('Loading…')];
+      if (!this.data) return [new vscode.TreeItem('Measuring…')];
       const groups = this.groups();
-      const notes = this.slurmNote();
-      if (groups.length === 1 && config().get('clusterGroupBy') === 'none') return [...notes, ...this.nodeItems(groups[0].nodes)];
+      const notes = [...this.slurmNote(), ...this.problems()];
+      if (groups.length === 1 && config().get('resourcesGroupBy') === 'none') return [...notes, ...this.nodeItems(groups[0].nodes)];
       return [...notes, ...groups.map(g => this.groupItem(g))];
     }
     if (element.slurmNote) return element.children;
     if (element.clusterGroup) return this.nodeItems(element.clusterGroup.nodes);
-    if (element.clusterNode) {
-      return nodeDetails('cluster') === 'jobs' ? this.jobItems(element.clusterNode) : this.resourceItems(element.clusterNode);
-    }
-    if (element.clusterJobs) return this.jobItems(element.owner, element.clusterJobs, element.resource);
+    if (element.clusterNode) return nodeDetails() === 'jobs' ? this.jobItems(element.clusterNode) : this.resourceItems(element.clusterNode);
+    if (element.resource) return this.jobItems(element.owner, element.resource);
+    if (element.entry) return this.innerItems(element.entry, element.owner, element.id);
     return [];
+  }
+
+  // A failed command after an earlier answer: the view keeps the last data and says what is missing.
+  problems() {
+    const notes = [];
+    if (this.error) notes.push(plainItem('res:cluster-error', 'jobrun cluster failed', 'showing its last answer', this.error, 'warning'));
+    if (this.resError) notes.push(plainItem('res:res-error', 'jobrun res failed', 'your jobs\' use is not measured', this.resError, 'warning'));
+    return notes;
   }
 
   // Why Slurm shows nothing (no sinfo / squeue here, or they failed) or only part (nodes without jobs), and which
@@ -1228,6 +1174,8 @@ class ClusterProvider {
   slurmNote() {
     const status = this.data.slurm_status || (this.data.slurm ? 'ok' : 'missing');
     if (status === 'ok') return [];
+    // without Slurm, the scope 'your nodes' is all there is: no note needed
+    if (status === 'missing' && this.scope === 'mine') return [];
     const message = this.data.slurm_message || '';
     const needed = this.data.slurm_needed || { sinfo: 'nodes, partitions and their allocations', squeue: 'the jobs on each node' };
     const partial = status === 'partial';
@@ -1238,7 +1186,7 @@ class ClusterProvider {
     item.slurmNote = true;
     item.description = partial ? '' : 'showing this machine only';
     item.iconPath = new vscode.ThemeIcon(partial ? 'warning' : 'info', new vscode.ThemeColor(partial ? 'charts.yellow' : 'charts.blue'));
-    item.tooltip = `${message}\n\nThe Cluster view runs these Slurm commands on this machine (any Slurm client that reaches the controller):\n` +
+    item.tooltip = `${message}\n\nThe Resources view runs these Slurm commands on this machine (any Slurm client that reaches the controller):\n` +
       Object.entries(needed).map(([command, what]) => `${command}: ${what}`).join('\n');
     item.children = [
       plainItem('cluster:slurm-status:why', message || 'no answer', '', message, partial ? 'warning' : 'error'),
@@ -1248,7 +1196,6 @@ class ClusterProvider {
     return [item];
   }
 
-  // Non-empty sections in display order: this machine's first, then the default partition, then the larger ones.
   // Which nodes take your jobs: jobrun's verdict per partition, corrected by jobboard.clusterPartitionAccess; a node
   // is usable if one of its partitions is (this machine outside Slurm always is).
   applyAccess() {
@@ -1270,14 +1217,22 @@ class ClusterProvider {
     }
   }
 
+  // A node of yours: this machine, or one that runs or expects a job of yours.
+  isMine(node) {
+    return node.local || Boolean(node.res && node.res.jobs.length) || (node.jobs || []).some(j => j.mine) ||
+      (node.pending || []).some(j => j.mine);
+  }
+
+  // The nodes in scope, in sections: this machine's first, then the default partition, then the larger ones.
   groups() {
     this.applyAccess();
-    const show = config().get('clusterShowNoAccess') !== false;
-    const nodes = (this.data.nodes || []).filter(n => show || n.usable);
+    const show = config().get('resourcesShowNoAccess') !== false;
+    const nodes = (this.data.nodes || []).filter(n => this.scope === 'mine' ? this.isMine(n) : show || n.usable);
+    this.shown = nodes;
     const byName = new Map(nodes.map(n => [n.name, n]));
     const partitions = (this.data.partitions || []).map(p => ({
       key: `p:${p.name}`, label: p.name, partition: p, nodes: p.nodes.map(name => byName.get(name)).filter(Boolean)}));
-    const mode = config().get('clusterGroupBy');
+    const mode = config().get('resourcesGroupBy');
     let groups;
     if (mode === 'none') {
       groups = [{ key: 'all', label: 'All nodes', nodes }];
@@ -1290,7 +1245,9 @@ class ClusterProvider {
       const alone = nodes.filter(n => !n.partitions.length);
       if (alone.length) groups = [{ key: 'local', label: 'This machine', nodes: alone }, ...groups];
     } else {  // sharedPartitions
-      const shared = partitions.filter(p => p.nodes.length > 1);
+      // which partitions count as shared does not depend on the scope
+      const all = new Map((this.data.partitions || []).map(p => [p.name, p.nodes.length]));
+      const shared = partitions.filter(p => all.get(p.label) > 1);
       const inShared = new Set(shared.flatMap(p => p.nodes.map(n => n.name)));
       const local = nodes.filter(n => n.local && !inShared.has(n.name));
       const other = nodes.filter(n => !n.local && !inShared.has(n.name));
@@ -1310,34 +1267,35 @@ class ClusterProvider {
   }
 
   groupItem(group) {
-    const item = new vscode.TreeItem(group.label, vscode.TreeItemCollapsibleState.Expanded);
+    // collapsed: the section headers alone already show each partition's load
+    const item = new vscode.TreeItem(group.label, vscode.TreeItemCollapsibleState.Collapsed);
     item.id = `cluster:${group.key}`;
     item.clusterGroup = group;
     if (group.nodes.some(n => n.partitions.length)) item.contextValue = 'cluster-group';
     const up = group.nodes.filter(n => n.available);
     const closed = group.nodes.filter(n => !n.usable).length;
-    // allocated / total over the nodes that are up, like each node's own columns
-    const sum = (key, of) => up.reduce((total, n) => total + (of(n, key) || 0), 0);
-    const totals = CLUSTER_RESOURCES.map(([key, label, fmt]) => [label, fmt(sum(key, held)), fmt(sum(key, (n, k) => n[k])), sum(key, (n, k) => n[k])])
-      .filter(([label, , , total]) => total || label !== 'GPU').map(([label, taken, total]) => `${label} ${taken}/${total}`);
+    // taken / total over the nodes that are up, like each node's own columns
+    const sum = of => up.reduce((total, n) => total + (of(n) || 0), 0);
+    const totals = NODE_RESOURCES.map(([key, label, fmt]) => [label, fmt(sum(n => nodeHeld(n, key))), fmt(sum(n => n[key])), sum(n => n[key])])
+      .filter(([label, , , total]) => total || label !== 'GPU').map(([label, used, total]) => `${label} ${used}/${total}`);
     const p = group.partition;
     item.description = [`${up.length}/${group.nodes.length} nodes up`, closed ? `${closed} no access` : '', ...totals,
       p && p.default ? 'default' : '', p ? (p.time_limit_s == null ? 'no time limit' : `limit ${duration(p.time_limit_s)}`) : '',
     ].filter(Boolean).join(' · ');
-    item.tooltip = `${group.label}: ${group.nodes.length} node${group.nodes.length === 1 ? '' : 's'}, ${up.length} up` +
+    item.tooltip = `${group.label}: ${group.nodes.length} node${group.nodes.length === 1 ? '' : 's'}${this.scope === 'mine' ? ' with your jobs' : ''}, ${up.length} up` +
       `${closed ? `, ${closed} you cannot use` : ''}.\n` +
-      'CPU, RAM and GPU: allocated / total over the nodes that are up, including those you cannot use (this machine: the larger of allocated and used).' +
+      'CPU, RAM and GPU: taken / total over the nodes that are up, including those you cannot use.' +
       (p ? `\nPartition time limit: ${p.time_limit}` : '');
     item.iconPath = new vscode.ThemeIcon(group.key === 'local' ? 'vm' : 'server-environment');
     return item;
   }
 
-  // Columns line up across every node of the view, not only within a section, since all sections share the indent.
+  // Columns line up across every node in view, not only within a section, since all sections share the indent.
   nodeItems(nodes) {
-    const all = this.data.nodes || [];
+    const all = this.shown || nodes;
     const texts = new Map(grid(all.map(n => this.nodeCells(n))).map((text, i) => [all[i].name, text]));
     // the resource columns start in one column; a short summary simply follows the name
-    const width = nodeDetails('cluster') === 'jobs' ? Math.max(0, ...all.map(n => textWidth(n.name))) : 0;
+    const width = nodeDetails() === 'jobs' ? Math.max(0, ...all.map(n => textWidth(n.name))) : 0;
     return nodes.map(node => {
       const item = this.nodeItem(node);
       item.label = node.name + spaces(width - textWidth(node.name));
@@ -1346,22 +1304,24 @@ class ClusterProvider {
     });
   }
 
-  // The node row: with resource rows below it (jobboard.clusterNodeDetails = resources), only the jobs and the state;
-  // otherwise also each resource, allocated / total with its traffic light.
+  // The node row: with resource rows below it (jobboard.resourcesNodeDetails = resources), only the jobs and the
+  // state; otherwise also each resource, taken / total with its traffic light.
   nodeCells(node) {
-    const counts = [(node.jobs || []).length ? `${node.jobs.length} job${node.jobs.length === 1 ? '' : 's'}` : '',
+    const entries = nodeEntries(node);
+    const mine = entries.filter(e => e.mine).length;
+    const counts = [entries.length ? `${entries.length} job${entries.length === 1 ? '' : 's'}${mine && mine < entries.length ? ` (${mine} yours)` : ''}` : '',
       (node.pending || []).length ? `${node.pending.length} queued` : ''].filter(Boolean).join(' · ');
     const notes = [node.local ? 'this machine' : '', node.usable ? '' : '🔒 no access', node.available ? '' : `⛔ ${node.state}`,
       node.usable && node.useAccounts.length ? `-A ${node.useAccounts.join(' / ')}` : ''].filter(Boolean).join(' · ');
-    if (nodeDetails('cluster') !== 'jobs') return [[notes, counts].filter(Boolean).join(' · ')];
-    const f = fractions(node);
+    if (nodeDetails() !== 'jobs') return [[notes, counts].filter(Boolean).join(' · ')];
+    const f = nodeFractions(node);
     const cells = [];
-    for (const [key, label, fmt] of CLUSTER_RESOURCES) {
+    for (const [key, label, fmt] of NODE_RESOURCES) {
       if (key === 'gpus' && !node.gpus) {
         cells.push('', '', '', '');
         continue;
       }
-      cells.push(`${node.available ? light(f[key])[0] : '⚪'} ${label}`, right(fmt(held(node, key))),
+      cells.push(`${node.available ? light(f[key])[0] : '⚪'} ${label}`, right(fmt(nodeHeld(node, key))),
         `/${node[key] != null ? fmt(node[key]) : '?'}`, key === 'gpus' ? node.gpu_types.join('+') : '');
     }
     // the state first in the last column: in a narrow sidebar the end of a row is cut off
@@ -1369,17 +1329,16 @@ class ClusterProvider {
   }
 
   nodeItem(node) {
-    const jobs = (node.jobs || []).length + (node.pending || []).length;
-    const expandable = jobs || nodeDetails('cluster') !== 'jobs';
+    const expandable = nodeEntries(node).length || (node.pending || []).length || nodeDetails() !== 'jobs';
     const item = new vscode.TreeItem(node.name, expandable ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.None);
     item.id = `cluster-node:${node.name}`;
     item.clusterNode = node;
     if (node.partitions.length) item.contextValue = 'cluster-node';
+    const f = nodeFractions(node);
     // large: the node's light stands above its resources' small ones
     // a node you cannot use keeps its load color, as a lock instead of a disc
-    item.iconPath = node.available ? lightIcon(light(iconFraction(fractions(node), config().get('clusterIcon')))[1], node.usable ? 'large' : 'lock')
+    item.iconPath = node.available ? lightIcon(light(iconFraction(f, config().get('resourcesIcon')))[1], node.usable ? 'large' : 'lock')
       : node.usable ? new vscode.ThemeIcon('circle-slash', new vscode.ThemeColor('disabledForeground')) : lightIcon('grey', 'lock');
-    const f = fractions(node);
     const md = new vscode.MarkdownString();
     md.appendMarkdown(`**${node.name}**${node.local ? ' (this machine)' : ''} — ${node.state}${node.available ? '' : ', takes no new jobs'}\n\n`);
     if (node.partitions.length) md.appendMarkdown(`partitions: \`${node.partitions.join(', ')}\`  \n`);
@@ -1387,47 +1346,73 @@ class ClusterProvider {
       const why = p.overridden ? `${p.usable ? 'usable' : 'no access'} (jobboard.clusterPartitionAccess)` : p.why || (p.usable ? 'open' : 'no access');
       md.appendMarkdown(`${p.usable ? '✓' : '🔒'} partition \`${p.name}\`: ${why}  \n`);
     }
-    for (const [key, label, fmt] of CLUSTER_RESOURCES) {
+    for (const [key, label, fmt] of NODE_RESOURCES) {
       if (key === 'gpus' && !node.gpus) continue;
-      const used = node.used && node.used[key] != null ? ` · used ${fmt(node.used[key])}` : '';
       const name = key === 'gpus' ? `GPUs (${node.gpu_types.join(', ') || 'model unknown'})` : label;
-      md.appendMarkdown(`${node.available ? light(f[key])[0] : ''} ${name}: allocated \`${fmt(node[`${key}_alloc`] || 0)}\` of \`${node[key] != null ? fmt(node[key]) : '?'}\`${used}  \n`);
+      const used = this.usedText(node, key);
+      md.appendMarkdown(`${node.available ? light(f[key])[0] : ''} ${name}: taken \`${fmt(nodeHeld(node, key))}\` of \`${node[key] != null ? fmt(node[key]) : '?'}\`` +
+        ` · allocated \`${fmt(node[`${key}_alloc`] || 0)}\`${used ? ` · ${used}` : ''}  \n`);
     }
     if (node.load != null) md.appendMarkdown(`load average (slurmd, minutes old): \`${node.load}\`  \n`);
-    md.appendMarkdown('\n🟢 up to 20% allocated, 🟠 up to 80%, 🔴 above.' +
-      (node.local ? ' On this machine the larger of allocated and used counts (work outside Slurm reserves nothing).' : ''));
+    md.appendMarkdown(`\n${LIGHT_RULE} ` + (node.res
+      ? 'Taken: each of your jobs counts the larger of what it uses and what it reserved; everything else the larger of ' +
+        'what other users\' Slurm jobs hold and what it uses.' +
+        (node.res.coarse ? ' CPU and RAM use come from slurmd (load average, free memory) and lag by minutes; when your jobs ' +
+          'on the node measurably use more, their sum counts instead.' : '')
+      : 'Taken: what Slurm allocated.'));
     item.tooltip = md;
     return item;
   }
 
-  // jobboard.clusterNodeDetails = resources: CPU, RAM, GPU (allocated / total, with the jobs that hold it), then the queue.
+  // What a node uses of a resource as text, where it is known: jobrun's measurement, else this machine's use.
+  usedText(node, key) {
+    const fmt = key === 'mem' ? bytes : cores;
+    if (node.res && key !== 'gpus') {
+      const value = key === 'cpus' ? node.res.cpu : node.res.mem;
+      const fromJobs = key === 'cpus' ? node.res.cpu_from_jobs : node.res.mem_from_jobs;
+      return value != null ? `used ${fmt(value)}${node.res.coarse ? fromJobs ? ' (your jobs on it)' : ' (slurmd, minutes old)' : ''}` : '';
+    }
+    return node.used && node.used[key] != null ? `used ${fmt(node.used[key])}` : '';
+  }
+
+  // jobboard.resourcesNodeDetails = resources: CPU, RAM, GPU (taken / total, with the jobs that hold it), each
+  // measured GPU, then the queue.
   resourceItems(node) {
     const id = `cluster-node:${node.name}`;
-    const f = fractions(node);
+    const f = nodeFractions(node);
+    const entries = nodeEntries(node);
     const items = [];
-    for (const [key, label, fmt, unit] of CLUSTER_RESOURCES) {
+    const res = node.res || {};
+    for (const [key, label, fmt, unit] of NODE_RESOURCES) {
       if (key === 'gpus' && !node.gpus) continue;
-      const jobs = (node.jobs || []).filter(job => job[key] > 0);
-      const item = new vscode.TreeItem(label, jobs.length || node.used ? vscode.TreeItemCollapsibleState.Collapsed
-        : vscode.TreeItemCollapsibleState.None);
-      item.id = `${id}:${key}`;
-      item.clusterJobs = jobs;
+      const holders = entries.filter(e => holds(e, key));
+      const other = key !== 'gpus' && res.other;
+      const used = this.usedText(node, key);
+      const alloc = fmt(node[`${key}_alloc`] || 0);
+      const item = resourceItem(`${id}:${key}`, key === 'gpus' && (res.gpus || []).length ? 'GPUs' : label, f[key],
+        [`${fmt(nodeHeld(node, key))}/${node[key] != null ? fmt(node[key]) : '?'}${unit}`, key === 'gpus' ? node.gpu_types.join('+') : '',
+          `allocated ${alloc}`, used].filter(Boolean).join(' · '),
+        `${label}: ${fmt(nodeHeld(node, key))} of ${node[key] != null ? fmt(node[key]) : '?'}${unit} taken; ${alloc} allocated by Slurm` +
+        `${used ? `, ${used}` : ''}.\n` + (key === 'cpus' ? 'CPUs are hardware threads, as Slurm counts them.\n' : '') +
+        'Expand for the jobs that hold it; yours show used/reserved.\n' + LIGHT_RULE,
+        lightIcon(node.available ? light(f[key])[1] : 'grey', 'small'));
+      if (holders.length || other || (node.used && !node.res)) item.collapsibleState = vscode.TreeItemCollapsibleState.Collapsed;
       item.owner = node;
       item.resource = key;
-      item.iconPath = lightIcon(node.available ? light(f[key])[1] : 'grey', 'small');
-      const alloc = fmt(node[`${key}_alloc`] || 0);
-      const used = node.used && node.used[key] != null ? `used ${fmt(node.used[key])}` : '';
-      item.tooltip = `${label}: ${alloc} of ${node[key] != null ? fmt(node[key]) : '?'}${unit} allocated by Slurm` +
-        (used ? `, ${used} on this machine (the larger counts)` : '');
-      // every bar is ten characters long, so the text after it starts in one column
-      item.description = `${f[key] != null ? `${bar(f[key])} ` : ''}` + [`${fmt(held(node, key))}/${node[key] != null ? fmt(node[key]) : '?'}${unit}`,
-        key === 'gpus' ? node.gpu_types.join('+') : '', used ? `allocated ${alloc}, ${used}` : ''].filter(Boolean).join(' · ');
+      items.push(item);
+    }
+    for (const gpu of res.gpus || []) {
+      const item = resourceItem(`${id}:gpu${gpu.index}`, `GPU ${gpu.index}`, gpu.util / 100,
+        `${Math.round(gpu.util)}% · VRAM ${bytes(gpu.vram)} / ${bytes(gpu.vram_total)}`,
+        `${gpu.name}\nThe light shows the larger of utilization and VRAM in use.`, lightIcon(light(gpuFraction(gpu))[1], 'small'));
+      item.collapsibleState = vscode.TreeItemCollapsibleState.Collapsed;
+      item.owner = node;
+      item.resource = `gpu${gpu.index}`;
       items.push(item);
     }
     if ((node.pending || []).length) {
       const item = new vscode.TreeItem('Queued', vscode.TreeItemCollapsibleState.Collapsed);
       item.id = `${id}:queued`;
-      item.clusterJobs = node.pending;
       item.owner = node;
       item.resource = 'queued';
       item.tooltip = 'Queued jobs the scheduler plans to start on this node, with its estimated start.';
@@ -1438,65 +1423,91 @@ class ClusterProvider {
     return alignLabels(items);
   }
 
-  // Jobs on a node, aligned in columns: running ones ending first, then queued ones starting first. resource: only
-  // that resource's amount (a row of jobboard.clusterNodeDetails = resources), or 'queued'; none: all of it.
-  jobItems(node, only = null, resource = null) {
-    const id = `cluster-node:${node.name}`;
-    const running = resource === 'queued' ? [] : [...(only || node.jobs || [])].sort((a, b) => (a.ends || Infinity) - (b.ends || Infinity));
-    const queued = resource && resource !== 'queued' ? [] : [...(resource ? only : node.pending || [])]
+  // Jobs on a node, aligned in columns: running ones ending first, then jobrun's jobs outside Slurm, then queued ones
+  // starting first. resource: only the jobs holding that resource, with their amount of it (a row of
+  // jobboard.resourcesNodeDetails = resources), 'gpuN' those on that GPU, or 'queued'; none: all of it.
+  jobItems(node, resource = null) {
+    const id = `cluster-node:${node.name}:${resource || 'all'}`;
+    const gpuIndex = resource && resource.startsWith('gpu') && resource !== 'gpus' ? Number(resource.slice(3)) : null;
+    let entries = resource === 'queued' ? [] : nodeEntries(node);
+    if (gpuIndex != null) entries = entries.filter(e => (measuredOf(e) || {}).gpus && measuredOf(e).gpus.includes(gpuIndex));
+    else if (resource) entries = entries.filter(e => holds(e, resource));
+    const queued = resource && resource !== 'queued' ? [] : [...(node.pending || [])]
       .sort((a, b) => (a.expected_start || Infinity) - (b.expected_start || Infinity));
-    const share = job => job.nodes > 1 ? ` (its share on this node; ${job.nodes} nodes in total)` : '';
-    // below a resource row (jobboard.clusterNodeDetails = resources) every cell is left-aligned text; the job list
-    // of jobboard.clusterNodeDetails = jobs right-aligns the numbers
-    const amount = job => {
-      if (resource === 'cpus') return [`${cores(job.cpus)} CPUs`];
-      if (resource === 'mem') return [bytes(job.mem)];
-      if (resource === 'gpus') return [`${cores(job.gpus)} GPU`];
-      if (resource === 'queued') return [allocText(job)];
-      return [right(cores(job.cpus)), 'CPU', right(bytes(job.mem)), job.gpus ? `${cores(job.gpus)} GPU` : ''];
-    };
     const items = [], rows = [];
-    for (const job of running) {
-      const item = new vscode.TreeItem(shortName(job.name || job.slurm_id));
-      item.id = `${id}:${resource || 'all'}:${job.slurm_id}`;
-      item.tooltip = `${job.name} (slurm ${job.slurm_id}) — ${job.state.toLowerCase()}\nuser: ${job.user}\npartition: ${job.partition}\n` +
-        `allocated: ${allocText(job)}${share(job)}\ntime limit: ${job.time_limit}` +
-        (job.started ? `\nstarted: ${new Date(job.started * 1000).toLocaleString()}` : '') +
-        (job.ends ? `\nends at the latest: ${new Date(job.ends * 1000).toLocaleString()}` : '');
-      item.iconPath = new vscode.ThemeIcon(job.mine ? 'account' : 'person', job.mine ? new vscode.ThemeColor('charts.blue') : undefined);
-      item.clusterJob = job;
-      item.contextValue = 'cluster-job';
-      items.push(item);
-      rows.push([job.user, ...amount(job), `limit ${limitText(job.time_limit_s)}`, job.ends ? `ends ${clock(job.ends)}` : '']);
+    const share = (e, key) => {
+      // one resource: a bar of used against reserved for what jobrun measures, else the allocation
+      const fmt = key === 'mem' ? bytes : cores;
+      const m = measuredOf(e);
+      const reserved = reservedOf(e, key);
+      const used = m && (key === 'cpus' ? m.cpu : m.mem);
+      const unit = key === 'cpus' ? ' CPUs' : '';
+      if (used != null) return [reserved ? bar(used / reserved, 6) : '', `${fmt(used)}${reserved != null ? ` / ${fmt(reserved)}${unit}` : ' · no budget'}`];
+      return ['', reserved != null ? `${fmt(reserved)}${unit} allocated` : amountText(e, key)];
+    };
+    for (const e of entries) {
+      items.push(entryItem(e, node, id));
+      const user = e.mine ? 'you' : e.slurm.user;
+      if (gpuIndex != null || resource === 'gpus') rows.push([user, gpuText(e)]);
+      else if (resource) rows.push([user, ...share(e, resource)]);
+      else {
+        rows.push([user, right(amountText(e, 'cpus')), 'CPU', right(amountText(e, 'mem')), 'RAM', gpuText(e),
+          e.slurm ? `limit ${limitText(e.slurm.time_limit_s)}` : '', e.slurm && e.slurm.ends ? `ends ${clock(e.slurm.ends)}` : '']);
+      }
     }
     for (const job of queued) {
-      const item = new vscode.TreeItem(shortName(job.name || job.slurm_id));
-      item.id = `${id}:${resource || 'all'}:queued:${job.slurm_id}`;
+      const name = shortName(job.name || job.slurm_id);
+      const item = new vscode.TreeItem(name);
+      item.id = `${id}:queued:${job.slurm_id}`;
+      const share = job.nodes > 1 ? ` (its share on this node; ${job.nodes} nodes in total)` : '';
       item.tooltip = `${job.name} (slurm ${job.slurm_id}) — queued, planned for this node\nuser: ${job.user}\npartition: ${job.partition}\n` +
-        `requested: ${allocText(job)}${share(job)}\ntime limit: ${job.time_limit}` +
+        `requested: ${allocText(job)}${share}\ntime limit: ${job.time_limit}` +
         (job.expected_start ? `\nexpected start: ${new Date(job.expected_start * 1000).toLocaleString()} (Slurm's estimate)` : '') +
         (job.reason ? `\nwhy queued: ${job.reason}` : '');
       item.iconPath = new vscode.ThemeIcon('clock', new vscode.ThemeColor(job.mine ? 'charts.blue' : 'charts.yellow'));
       item.clusterJob = job;
       item.contextValue = 'cluster-job';
       items.push(item);
-      rows.push([job.user, ...amount(job),
-        `limit ${limitText(job.time_limit_s)}`, job.expected_start ? `start ~${clock(job.expected_start)}` : 'queued',
-        job.reason ? `(${job.reason})` : '']);
+      const when = [job.expected_start ? `start ~${clock(job.expected_start)}` : 'queued', job.reason ? `(${job.reason})` : ''];
+      const owner = job.mine ? 'you' : job.user;
+      rows.push(resource === 'queued' ? [owner, allocText(job), `limit ${limitText(job.time_limit_s)}`, ...when]
+        : [owner, right(cores(job.cpus)), 'CPU', right(bytes(job.mem)), 'RAM', job.gpus ? `${cores(job.gpus)} GPU` : '',
+          `limit ${limitText(job.time_limit_s)}`, when.filter(Boolean).join(' ')]);
     }
-    if (node.used && resource && ['cpus', 'mem', 'gpus'].includes(resource)) {
+    // what runs outside jobrun on a node it measures (other users, others' Slurm jobs, the system), else this
+    // machine's use as a whole
+    const other = node.res && node.res.other;
+    if (other && resource !== 'queued' && resource !== 'gpus') {
+      const vram = other.vram != null ? `VRAM ${bytes(other.vram)}` : '';
+      items.push(plainItem(`${id}:other`, 'other processes', '',
+        'Everything not started through jobrun: other users, Slurm jobs of others, the system.', 'person'));
+      rows.push(gpuIndex != null ? ['', vram]
+        : resource ? ['', '', `${(resource === 'mem' ? bytes : cores)(resource === 'mem' ? other.mem : other.cpu)} used`]
+        : ['', right(cores(other.cpu)), 'CPU', right(bytes(other.mem)), 'RAM', vram, '', '']);
+    } else if (!node.res && node.used && resource && ['cpus', 'mem', 'gpus'].includes(resource)) {
       const fmt = resource === 'mem' ? bytes : cores;
-      items.push(plainItem(`${id}:${resource}:used`, 'in use now', '',
-        'Measured on this machine: all processes, also those outside Slurm.', 'pulse'));
-      rows.push(['', `${fmt(node.used[resource])}${resource === 'cpus' ? ' CPUs' : resource === 'gpus' ? ' GPU' : ''}`, '', '']);
+      items.push(plainItem(`${id}:used`, 'in use now', '', 'Measured on this machine: all processes, also those outside Slurm.', 'pulse'));
+      rows.push(['', '', `${fmt(node.used[resource])} used`]);
     }
-    grid(rows, resource ? [] : ['', '  ', ' ', '  ']).forEach((text, i) => { items[i].description = text; });
+    grid(rows, resource ? ['', '  ', ' '] : ['', '  ', ' ', '  ']).forEach((text, i) => { items[i].description = text; });
+    return alignLabels(items);
+  }
+
+  // The jobrun jobs inside a Slurm allocation, each with its used/reserved.
+  innerItems(entry, node, parentId) {
+    const items = [], rows = [];
+    for (const run of entry.inner) {
+      const inner = { key: `run:${run.id}`, slurm: null, run, inner: [], mine: true };
+      items.push(entryItem(inner, node, parentId));
+      rows.push(['you', right(amountText(inner, 'cpus')), 'CPU', right(amountText(inner, 'mem')), 'RAM', gpuText(inner)]);
+    }
+    grid(rows, ['', '  ', ' ', '  ']).forEach((text, i) => { items[i].description = text; });
     return alignLabels(items);
   }
 }
 
 // ---------------------------------------------------------------- srun / sbatch templates
-// Right-click a node, a group or a job in the Cluster view: an srun command or an sbatch header that asks for it, with
+// Right-click a node, a group or a job in the Resources view: an srun command or an sbatch header that asks for it, with
 // placeholder resources (a node or group) or the job's own (a job). Partitions you cannot use are left out; the
 // account is the one the partition needs (jobrun's access verdict or jobboard.clusterPartitionAccess).
 
@@ -1556,7 +1567,7 @@ function slurmOptions(provider, item) {
   const group = item.clusterGroup;
   const nodes = node ? [node] : group.nodes.filter(n => n.partitions.length);
   const target = slurmTarget(byName, nodes);
-  if (!target.usable) notes.push(`you have no access to ${node ? node.name : group.label} (Cluster view)`);
+  if (!target.usable) notes.push(`you have no access to ${node ? node.name : group.label} (Resources view)`);
   if (target.skipped.length) notes.push(`also possible with another account: ${target.skipped.join(', ')}`);
   // a GPU-model group asks for that model
   const model = group && group.key.startsWith('gpu:') && nodes.every(n => n.gpu_types.length === 1) ? nodes[0].gpu_types[0] : null;
@@ -1658,24 +1669,17 @@ function activate(context) {
     .catch(err => vscode.window.showErrorMessage(`jobrun ${args[0]}: ${err.message}`))
     .finally(() => provider.refresh(true));
 
-  const resources = new ResourcesProvider();
+  const resources = new ResourcesProvider(context.globalState);
   const resourceView = vscode.window.createTreeView('jobboard.resources', { treeDataProvider: resources, showCollapseAll: true });
   resources.view = resourceView;
+  resources.describe();
 
-  const cluster = new ClusterProvider();
-  const clusterView = vscode.window.createTreeView('jobboard.cluster', { treeDataProvider: cluster, showCollapseAll: true });
-  cluster.view = clusterView;
-  // expanded with jobboard.clusterSeconds 0: load once, then only with the refresh button
-  const showCluster = () => { if (cluster.auto() || !cluster.data) cluster.refresh(true); };
-
-  let timer, resourceTimer, clusterTimer;
+  let timer, resourceTimer;
   const schedule = () => {
     clearInterval(timer);
     clearInterval(resourceTimer);
-    clearInterval(clusterTimer);
     timer = setInterval(() => provider.refresh(), Math.max(2, config().get('refreshSeconds')) * 1000);
     resourceTimer = setInterval(() => resources.refresh(), Math.max(5, config().get('resourceSeconds')) * 1000);
-    if (cluster.auto()) clusterTimer = setInterval(() => cluster.refresh(), Math.max(10, config().get('clusterSeconds')) * 1000);
   };
   schedule();
   syncSharedSettings().finally(() => provider.refresh());
@@ -1683,41 +1687,34 @@ function activate(context) {
   offerSetup(context);
 
   context.subscriptions.push(
-    view, resourceView, clusterView, provider.statusBar,
-    { dispose: () => { clearInterval(timer); clearInterval(resourceTimer); clearInterval(clusterTimer); } },
+    view, resourceView, provider.statusBar,
+    { dispose: () => { clearInterval(timer); clearInterval(resourceTimer); } },
     resourceView.onDidChangeVisibility(event => { if (event.visible) resources.refresh(true); }),
     vscode.commands.registerCommand('jobboard.refreshResources', () => resources.refresh(true)),
-    clusterView.onDidChangeVisibility(event => { if (event.visible) showCluster(); }),
-    vscode.commands.registerCommand('jobboard.refreshCluster', () => cluster.refresh(true)),
+    vscode.commands.registerCommand('jobboard.showAllNodes', () => resources.setScope('all')),
+    vscode.commands.registerCommand('jobboard.showMyNodes', () => resources.setScope('mine')),
     ...['filterResources', 'refilterResources'].map(name => vscode.commands.registerCommand(`jobboard.${name}`,
       () => editFilter(resources, 'jobboard.resourcesFiltered', 'Filter Resources'))),
-    ...['filterCluster', 'refilterCluster'].map(name => vscode.commands.registerCommand(`jobboard.${name}`,
-      () => editFilter(cluster, 'jobboard.clusterFiltered', 'Filter Cluster'))),
     vscode.commands.registerCommand('jobboard.clearResourcesFilter', () => setFilter(resources, 'jobboard.resourcesFiltered', '')),
-    vscode.commands.registerCommand('jobboard.clearClusterFilter', () => setFilter(cluster, 'jobboard.clusterFiltered', '')),
-    vscode.commands.registerCommand('jobboard.clusterGroupBy', () => pickSetting('clusterGroupBy', CLUSTER_GROUPINGS, 'Group nodes by')),
-    vscode.commands.registerCommand('jobboard.resourcesNodeDetails', () => pickSetting('resourcesNodeDetails', NODE_DETAILS, 'Resources: expanding a node shows')),
-    vscode.commands.registerCommand('jobboard.clusterNodeDetails', () => pickSetting('clusterNodeDetails', NODE_DETAILS, 'Cluster: expanding a node shows')),
-    vscode.commands.registerCommand('jobboard.copySrun', item => copySlurm(cluster, item, 'srun')),
-    vscode.commands.registerCommand('jobboard.copySbatch', item => copySlurm(cluster, item, 'sbatch')),
-    vscode.commands.registerCommand('jobboard.clusterIcon', () => pickSetting('clusterIcon', CLUSTER_ICONS, "Cluster: a node's icon color shows")),
-    vscode.commands.registerCommand('jobboard.resourcesIcon', () => pickSetting('resourcesIcon', CLUSTER_ICONS, "Resources: a node's icon color shows")),
+    vscode.commands.registerCommand('jobboard.resourcesGroupBy', () => pickSetting('resourcesGroupBy', NODE_GROUPINGS, 'Group nodes by')),
+    vscode.commands.registerCommand('jobboard.resourcesNodeDetails', () => pickSetting('resourcesNodeDetails', NODE_DETAILS, 'Expanding a node shows')),
+    vscode.commands.registerCommand('jobboard.copySrun', item => copySlurm(resources, item, 'srun')),
+    vscode.commands.registerCommand('jobboard.copySbatch', item => copySlurm(resources, item, 'sbatch')),
+    vscode.commands.registerCommand('jobboard.resourcesIcon', () => pickSetting('resourcesIcon', NODE_ICONS, "A node's icon color shows")),
     vscode.workspace.onDidChangeConfiguration(async event => {
       if (!event.affectsConfiguration('jobboard')) return;
       schedule();
       if (Object.keys(SHARED_SETTINGS).some(key => event.affectsConfiguration(`jobboard.${key}`))) await syncSharedSettings(event);
       provider.refresh(true);
-      if (['resourcesNodeDetails', 'resourcesIcon'].some(key => event.affectsConfiguration(`jobboard.${key}`))) resources.emitter.fire();  // redraw, no new measurement
+      const redraw = ['resourcesNodeDetails', 'resourcesIcon', 'resourcesGroupBy', 'resourcesShowNoAccess',
+        'clusterPartitionAccess', 'clusterAssumeAccountPartitions'];
+      if (redraw.some(key => event.affectsConfiguration(`jobboard.${key}`))) resources.emitter.fire();  // regroup and recolor, no new query
       else resources.refresh();
-      if (['clusterGroupBy', 'clusterIcon', 'clusterNodeDetails', 'clusterShowNoAccess', 'clusterPartitionAccess', 'clusterAssumeAccountPartitions'].some(key => event.affectsConfiguration(`jobboard.${key}`))) {
-        cluster.emitter.fire();  // regroup and recolor what is shown, no new Slurm query
-      } else if (cluster.visible() && cluster.auto()) cluster.refresh();
     }),
     view.onDidChangeVisibility(event => { if (event.visible) provider.refresh(true); }),
     vscode.window.onDidChangeWindowState(state => {
       if (state.focused && provider.stale) provider.refresh(true);
       if (state.focused) resources.refresh();
-      if (state.focused && cluster.auto()) cluster.refresh();
     }),
     vscode.commands.registerCommand('jobboard.refresh', () => provider.refresh(true)),
     vscode.commands.registerCommand('jobboard.demo', () => run(['demo'], 'Started the demo jobs')),

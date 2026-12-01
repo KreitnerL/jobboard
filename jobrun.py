@@ -1534,6 +1534,7 @@ def resources(rows: list[dict]) -> dict:
             if len(on) > 1:  # Slurm reports a multi-node job as a whole
                 usage = {k: (v / len(on) if isinstance(v, float) and k != "gpu_util" else v) for k, v in usage.items()}
             members.append({"id": r["id"], "name": r["name"], "group": r.get("group"), "kind": r.get("kind"),
+                            "slurm_id": r.get("slurm_id"),
                             "pool": r.get("pool"), "role": r.get("role"),
                             "measured": r["id"] in jobs_usage, **usage,
                             "reserved": job_reservation(r, reservations.get(str(r.get("slurm_id"))), limits.get(r["id"]))})
