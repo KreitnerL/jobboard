@@ -8,6 +8,11 @@ jobboard is a **VS Code extension** (the Job Board) with two companions: the **`
 which starts and tracks the jobs, and a **skill for coding agents** (Claude Code, Codex, Cursor, Copilot, ...), so
 the jobs they start show up on the board too. One installer sets up all three ([Install](#install--update)).
 
+The board has two panels: **Jobs** lists the jobs with their progress, logs and problems; **Resources** shows every
+node of your Slurm cluster and this machine (or, with the person button, only the nodes that run your jobs): what is
+taken of its CPUs, RAM and GPUs, and every job on it, yours with what they use of their reservation. Right-click a
+node or job there to copy an sbatch header or srun command for it.
+
 <p align="center">
   <img src="docs/jobboard.png" width="800" alt="The Job Board in VS Code: a sweep with a running and a waiting job, a stalled training job on a Slurm GPU node, finished jobs, and CPU, RAM and GPU use per node and per job">
 </p>
@@ -16,8 +21,8 @@ the jobs they start show up on the board too. One installer sets up all three ([
 - **Anything that runs.** Local commands, processes that are already running, Slurm jobs.
 - **Survives everything.** State lives in small files, not in the editor, so jobs stay tracked when VS Code
   closes, an SSH session drops or an agent's watcher dies.
-- **Resources at a glance.** CPU, RAM, GPU and VRAM per node, and for each job what it uses next to what it
-  reserved, so you see how much room is left for the next job.
+- **Resources at a glance.** CPU, RAM, GPU and VRAM of the nodes your jobs run on, with what each job uses next
+  to what it reserved, and with one click every node of your Slurm cluster, so you see where the next job fits.
 - **Groups, pools, stages, dependencies.** Watch a whole sweep at once, let workers on several nodes share one
   list as a single job, see which stage of a pipeline a job is in, and chain jobs so one starts when the other has
   finished.
@@ -66,11 +71,16 @@ and the skills it installed before. Run it again also to add what you skipped.
 
 Requires Linux and Python 3.9 or newer; nothing else.
 
-**From a clone** (e.g. with your own changes), run this in the clone to install or update from it:
+## Development
 
 ```bash
-(cd vscode && npx @vscode/vsce package -o jobboard.vsix) && ./install.sh
+(cd vscode && npx @vscode/vsce package -o jobboard.vsix) && ./install.sh --link   # install or update from this clone
+python -m pytest -q tests
 ```
+
+The first line builds the extension from this clone and installs it with the clone's skill; with `--link`, the
+`jobrun` command points at the clone, so edits to `jobrun.py` take effect at once. Run it again after changing the
+extension. Packaging bundles `jobrun.py` and the skill into the extension (`vscode/scripts/bundle.js`).
 
 ## Try it
 
@@ -78,10 +88,17 @@ Requires Linux and Python 3.9 or newer; nothing else.
 jobrun demo
 ```
 
-starts three short example jobs (about 2 minutes) in one group: a training run with stages and a tqdm bar, a sweep
-whose progress counts `Trial N completed` lines, and a report that waits for the training run. Watch them in the
-**Jobs** view (activity bar) or with `jobrun ls`, then remove them with the trash icon or
-`jobrun rm --group "jobrun demo"`. The empty Jobs view also has a **Run Demo Jobs** button.
+starts five short example jobs (about 2 minutes) in one group, on any Linux machine with Python, no Slurm needed:
+
+- a training run with stages and a tqdm bar, using half a CPU and 128 MB of RAM against its budget, so it shows in
+  the **Resources** panel;
+- a sweep whose progress counts `Trial N completed` lines, and that reports a problem halfway (`JOBRUN_EVENT warn`);
+- a report that waits for the training run;
+- a pool: two workers that work through one list of 24 cases together.
+
+Watch them in the **Jobs** and **Resources** panels (activity bar) or with `jobrun ls` and `jobrun res`, then remove
+them with the trash icon or `jobrun rm --group "jobrun demo"`. The empty Jobs panel also has a **Run Demo Jobs**
+button.
 
 ## Uninstall
 
@@ -330,59 +347,6 @@ Without `--any`, `wait` waits for all jobs, as before; that stays the default be
 should use `--any` (or one `wait` per job), so that a crash is reported at once instead of when the last job ends.
 Waiting is separate from running: if the waiting shell dies, the job keeps running and stays tracked.
 
-## Resources
-
-The **Resources** panel (and `jobrun res`) shows what your jobs use: this machine and every node that runs one of
-them: per node how much CPU and RAM is **taken** of the total, per job how much of its reservation it **uses**, and
-GPU and VRAM use. A job takes the larger of what it uses and what it reserved. Use it to size new jobs to what is
-still free.
-
-```
-▾ workstation  this machine · 4 jobs
-  ▾ CPU     ██░░░░░░░░ 10.2 / 64 CPUs
-      tuning s4103         7.8 · no budget
-      train unet           ██░░░░ 0.7 / 2
-      other                0.4
-  ▸ RAM     ████████░░ 196G / 252G
-  ▸ GPU 0   ███████░░░ 69% · VRAM 2.97G / 48G
-```
-
-- **Give each job a budget**, so the panel knows what it has reserved. Slurm jobs have their allocation; for others,
-  print `JOBRUN_BUDGET cpus=12 mem=96G gpus=1` from the program, or pass `jobrun run --cpus 8 --mem 20G --gpus 1`.
-  A `systemd-run --scope -p MemoryMax=…` limit counts too.
-- Traffic lights for each node and resource: 🟢 up to 20% taken, 🟠 up to 80%, 🔴 above. The palette button picks
-  what a node's light shows (`jobboard.resourcesIcon`).
-- It measures only while the panel is visible (every 15 s, `jobboard.resourceSeconds`) and never wakes an idle GPU.
-  Other nodes are seen through Slurm: their CPU and RAM use is coarse, their GPU use unknown.
-- The title bar filters the rows, and switches between CPU/RAM/GPU rows and a plain job list per node
-  (`jobboard.resourcesNodeDetails`).
-
-## Cluster
-
-<img src="docs/cluster.png" width="700" alt="The Cluster panel: partitions with their nodes, each node's CPU, RAM and GPU allocation in columns with traffic lights, and node2 expanded to its jobs with owner, allocation, time limit and end, and a queued job with its expected start">
-
-The **Cluster** panel (collapsed by default; and `jobrun cluster`) shows every Slurm node and this machine, grouped
-by partition, with the CPUs, RAM and GPUs allocated of the total and a traffic light for each: 🟢 up to 20%,
-🟠 up to 80%, 🔴 above. Use it to see where a new job fits, and when resources free up.
-
-- Expand a node to see its jobs (owner, allocation, time limit, end) and the queued jobs Slurm plans for it, with
-  their expected start. Your own jobs are blue.
-- Nodes whose partitions do not admit your Slurm accounts or groups show a lock in their load color, so you still see
-  how busy they are (`jobboard.clusterShowNoAccess` hides them); a partition that needs a specific account shows the
-  `-A` to use. Access comes from the partitions' allowed groups, from jobs seen running or refused there in the last
-  7 days, from `scontrol` where users may run it, and else from an assumption: a partition named after a Slurm account
-  admits only that account (`jobboard.clusterAssumeAccountPartitions`). Nothing is submitted to find out; correct a
-  partition in `jobboard.clusterPartitionAccess`.
-- Right-click a node, a group or a job: **Copy sbatch Header** or **Copy srun Command** asks for that node or group,
-  with the partition and the `--account` it needs, placeholder resources and comments on what is free; for a job, its
-  own partition, resources and time limit (the account only if the partition needs one from you).
-- The title bar has a filter (node, job or user name, GPU model, partition), the choice between CPU/RAM/GPU rows and
-  the job list of the screenshot (`jobboard.clusterNodeDetails`), the grouping and the rule for a node's light.
-- It is light on the Slurm controller: one `sinfo` and one `squeue` per refresh, shared by all windows for 10 s, every
-  30 s while the panel is open (`jobboard.clusterSeconds`; 0: only by hand).
-- It needs the Slurm commands `sinfo` and `squeue`. Without them, or when the controller does not answer, it shows
-  this machine and says what is missing.
-
 ## Logs
 
 - `jobrun run` writes the command's output to `~/.jobs/logs/<id>.log`, or to `--log FILE`.
@@ -415,11 +379,10 @@ The **VS Code settings** (search for "Job Board") cover the dashboard:
 | `statusBar` | running | Count `running` or `active` (also waiting) jobs, or `hidden` |
 | `diskWarnGB` | 5 | Warn when the disk with the registry or a running job's log has less free space |
 | `refreshSeconds` · `resourceSeconds` | 10 · 15 | How often the job list and the Resources view refresh |
-| `resourcesNodeDetails` · `clusterNodeDetails` | resources · resources | Expanding a node in that view shows `resources` (CPU, RAM, GPU rows with the jobs below) or `jobs` (the jobs directly; the node's row shows the resources) |
-| `clusterSeconds` | 30 | How often the Cluster view refreshes while it is expanded; 0: only with its refresh button |
-| `clusterGroupBy` | sharedPartitions | `sharedPartitions`, `partitions`, `gpuType` or `none` (see [Cluster](#cluster)) |
-| `resourcesIcon` · `clusterIcon` | worst · worst | What a node's icon color shows in that view: `worst`, `best`, `gpu`, `cpu` or `ram` |
-| `clusterShowNoAccess` · `clusterPartitionAccess` | on · {} | Show nodes you cannot use (with a lock); per-partition corrections, e.g. `{"gpu": true}` |
+| `resourcesNodeDetails` | resources | Expanding a node in the Resources view shows `resources` (CPU, RAM, GPU rows with the jobs below) or `jobs` (the jobs directly; the node's row shows the resources) |
+| `resourcesGroupBy` | sharedPartitions | How the Resources view groups nodes: `sharedPartitions`, `partitions`, `gpuType` or `none` |
+| `resourcesIcon` | worst | What a node's icon color shows: `worst`, `best`, `gpu`, `cpu` or `ram` |
+| `resourcesShowNoAccess` · `clusterPartitionAccess` | on · {} | Show nodes you cannot use (with a lock) when all nodes are shown; per-partition corrections, e.g. `{"gpu": true}` |
 | `clusterAssumeAccountPartitions` | on | Where nothing better is known, a partition named after a Slurm account admits only that account |
 | `updateWhileUnfocused` | off | Keep redrawing while VS Code is not focused (e.g. on a second monitor) |
 | `command` · `registry` | | Path to `jobrun`; registry folder (`JOBRUN_HOME`) |
@@ -480,7 +443,7 @@ Lines a program can print (anywhere in a line; one per line) to tell jobrun what
 |---|---|
 | `JOBRUN_PROGRESS 246/600` | progress of the current stage ([Progress](#progress)) |
 | `JOBRUN_STAGE convert 2/3` | a new stage begins; `2/3` is optional ([Stages](#stages)) |
-| `JOBRUN_BUDGET cpus=12 mem=96G gpus=1` | what the job has been given, any subset of the keys ([Resources](#resources)) |
+| `JOBRUN_BUDGET cpus=12 mem=96G gpus=1` | what the job has been given, any subset of the keys (shown as reserved in the Resources view) |
 | `JOBRUN_EVENT error <message>` · `JOBRUN_EVENT warn <message>` | a problem while the job keeps running ([Report problems](#report-problems)) |
 | `JOBRUN_ITEM [label]` | a pool's worker finished one item of the shared list ([Pools](#pools)) |
 
@@ -502,16 +465,6 @@ Requires Linux (`/proc`) and Python ≥ 3.9. Slurm is optional.
 
 `jobrun setup` records everything it creates in `~/.local/share/jobboard/install.json`; `jobrun uninstall` works
 through that list.
-
-## Development
-
-```bash
-./install.sh --link       # the jobrun command points at this clone, so edits take effect at once
-python -m pytest -q tests
-cd vscode && npx @vscode/vsce package -o jobboard.vsix && code --install-extension jobboard.vsix
-```
-
-Packaging the extension bundles `jobrun.py` and the skill into it (`vscode/scripts/bundle.js`).
 
 ## License
 
