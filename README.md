@@ -6,7 +6,7 @@ agent and on any node of your cluster, with progress, ETA and resource use.**
 
 jobboard is a **VS Code extension** (the Job Board) with two companions: the **`jobrun` command-line tool**,
 which starts and tracks the jobs, and a **skill for coding agents** (Claude Code, Codex, Cursor, Copilot, ...), so
-the jobs they start show up on the board too. One installer sets up all three ([Install](#install)).
+the jobs they start show up on the board too. One installer sets up all three ([Install](#install--update)).
 
 <p align="center">
   <img src="docs/jobboard.png" width="800" alt="The Job Board in VS Code: a sweep with a running and a waiting job, a stalled training job on a Slurm GPU node, finished jobs, and CPU, RAM and GPU use per node and per job">
@@ -25,7 +25,7 @@ the jobs they start show up on the board too. One installer sets up all three ([
   written in plain JavaScript.
 - **Agent-friendly.** Comes with a skill, so Claude Code, Codex, Cursor or Copilot register every job they start.
 
-## Install
+## Install / Update
 
 jobboard has three parts: the **`jobrun` command**, the **VS Code extension** (the Job Board) and the **skill**
 that teaches your coding agents to use `jobrun`. One command installs all three and asks about each:
@@ -59,26 +59,18 @@ The setup wizard (`jobrun setup`) offers three steps, each of which you can skip
    skill)."*
 
 Setup never overwrites files it did not create: an existing skill, command or instruction that mentions jobrun is
-left alone. Run it again at any time to update or to add what you skipped.
+left alone.
 
-### Other ways to install, and what each one covers
-
-| Route | `jobrun` command | Job Board | Agents |
-|---|---|---|---|
-| `curl … \| sh`, or `./install.sh` in a clone | ✓ | ✓ | ✓ (you pick) |
-| `… \| sh -s -- --yes --agents claude-code,codex` | ✓ | ✓ | ✓ (no questions; without `--agents` no skill; also `--no-vscode`, `--no-instructions`) |
-| `pipx install git+https://github.com/KreitnerL/jobboard` (or `uv tool install …`) | ✓ | run `jobrun setup` | run `jobrun setup` |
-| VS Code extension only (`jobboard.vsix` from the [releases](https://github.com/KreitnerL/jobboard/releases)) | in VS Code terminals | ✓ | GitHub Copilot in VS Code; others: run the setup command it shows |
-| Claude Code plugin: `/plugin install jobrun --marketplace KreitnerL/jobboard` | install separately | install separately | Claude Code (with updates) |
-| [Agent Skills installer](https://skills.sh): `npx skills add KreitnerL/jobboard -g` | install separately | install separately | 70+ agents |
-| Only the file: `curl -o ~/.local/bin/jobrun https://raw.githubusercontent.com/KreitnerL/jobboard/main/jobrun.py && chmod +x ~/.local/bin/jobrun` | ✓ | | |
-
-The VS Code extension brings its own copy of `jobrun`: the Job Board works at once, `jobrun` works in VS Code's
-terminals, and Copilot gets the skill. It cannot install the command for other shells or the skill for other
-agents; on first start it shows the command that does (`jobrun setup`, run from the extension's copy), and its
-**Set Up Terminal and Agents** button runs it.
+**To update**, run the same command again: it fetches the latest version and replaces the command, the extension
+and the skills it installed before. Run it again also to add what you skipped.
 
 Requires Linux and Python 3.9 or newer; nothing else.
+
+**From a clone** (e.g. with your own changes), run this in the clone to install or update from it:
+
+```bash
+(cd vscode && npx @vscode/vsce package -o jobboard.vsix) && ./install.sh
+```
 
 ## Try it
 
@@ -452,7 +444,7 @@ An environment variable `JOBRUN_<KEY>` (e.g. `JOBRUN_AUTO_CLEAN_DAYS=0`) takes p
 ## Use with AI coding agents
 
 `jobrun setup` installs the [jobrun skill](skills/jobrun/SKILL.md) for the agents you pick (see
-[Install](#install); also available as a Claude Code plugin and through `npx skills add`). The agent then launches every long command through `jobrun`, names and groups its jobs, picks
+[Install](#install--update); also available as a Claude Code plugin and through `npx skills add`). The agent then launches every long command through `jobrun`, names and groups its jobs, picks
 a sensible progress unit, declares the job's CPU budget, checks `jobrun res` before big jobs, and looks at
 `jobrun ls` instead of asking you. For another agent, use `npx skills add KreitnerL/jobboard -g -a <agent>` or copy
 `skills/jobrun` into its skills folder, and add the instruction line above to its instructions file.
