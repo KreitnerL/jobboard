@@ -85,6 +85,14 @@
         "title": "Copy Command"
       },
       {
+        "command": "jobboard.copyPid",
+        "title": "Copy PID"
+      },
+      {
+        "command": "jobboard.copyId",
+        "title": "Copy Job ID"
+      },
+      {
         "command": "jobboard.stopGroup",
         "title": "Stop Group",
         "icon": "$(debug-stop)"
@@ -385,6 +393,14 @@
         },
         {
           "command": "jobboard.copyCommand",
+          "when": "false"
+        },
+        {
+          "command": "jobboard.copyPid",
+          "when": "false"
+        },
+        {
+          "command": "jobboard.copyId",
           "when": "false"
         },
         {

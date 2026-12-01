@@ -623,6 +623,22 @@ function jobItem(job, jobs = []) {
   return item;
 }
 
+// Detail rows just copied by a click: they show a check mark for a moment, so the click visibly did something.
+const copiedRows = new Set();
+const COPIED_MS = 1500;
+
+function copyToClipboard(provider, text, what, rowId) {
+  vscode.env.clipboard.writeText(text);
+  vscode.window.setStatusBarMessage(`$(check) Copied ${what}`, COPIED_MS * 2);
+  if (!rowId) return;
+  copiedRows.add(rowId);
+  provider.render(true);
+  setTimeout(() => {
+    copiedRows.delete(rowId);
+    provider.render(true);
+  }, COPIED_MS);
+}
+
 function detailItems(job) {
   const where = job.kind === 'pool' ? (job.hosts || []).join(', ')
     : [job.host, job.slurm_id && `slurm ${job.slurm_id}`, job.pid && `pid ${job.pid}`].filter(Boolean).join(', ');
@@ -639,6 +655,22 @@ function detailItems(job) {
     item.iconPath = new vscode.ThemeIcon(icon);
     if (key === 'log') item.command = { command: 'jobboard.openLog', title: 'Open Log', arguments: [{ job }] };
     if (key === 'cwd') item.command = { command: 'jobboard.openFolder', title: 'Reveal', arguments: [{ job }] };
+    if (key === 'id') {
+      item.command = { command: 'jobboard.copyId', title: 'Copy Job ID', arguments: [{ job, rowId: item.id }] };
+      item.tooltip = `${value}\n\nClick to copy`;
+    }
+    if (key === 'cmd') {
+      item.command = { command: 'jobboard.copyCommand', title: 'Copy Command', arguments: [{ job, rowId: item.id }] };
+      item.tooltip = `${value}\n\nClick to copy`;
+    }
+    if (key === 'where' && (job.pid || job.slurm_id)) {
+      item.command = { command: 'jobboard.copyPid', title: 'Copy PID', arguments: [{ job, rowId: item.id }] };
+      item.tooltip = `${value}\n\nClick to copy the ${job.pid ? 'pid' : 'Slurm job id'}`;
+    }
+    if (copiedRows.has(item.id)) {
+      item.description = 'copied to clipboard';
+      item.iconPath = new vscode.ThemeIcon('check', new vscode.ThemeColor('charts.green'));
+    }
     return item;
   });
 }
@@ -1707,7 +1739,12 @@ function activate(context) {
     vscode.commands.registerCommand('jobboard.openFolder', item => {
       if (item.job.cwd) vscode.commands.executeCommand('revealInExplorer', vscode.Uri.file(item.job.cwd));
     }),
-    vscode.commands.registerCommand('jobboard.copyCommand', item => vscode.env.clipboard.writeText(item.job.cmd || '')),
+    vscode.commands.registerCommand('jobboard.copyCommand', item => copyToClipboard(provider, item.job.cmd || '', 'command', item.rowId)),
+    vscode.commands.registerCommand('jobboard.copyId', item => copyToClipboard(provider, item.job.id, `job id ${item.job.id}`, item.rowId)),
+    vscode.commands.registerCommand('jobboard.copyPid', item => {
+      const [what, id] = item.job.pid ? ['pid', item.job.pid] : ['Slurm job id', item.job.slurm_id];
+      if (id) copyToClipboard(provider, String(id), `${what} ${id}`, item.rowId);
+    }),
     vscode.commands.registerCommand('jobboard.stopGroup', async item => {
       const running = item.group.members.filter(job => ACTIVE.has(job.status)).length;
       const choice = await vscode.window.showWarningMessage(
