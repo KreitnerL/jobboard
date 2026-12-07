@@ -601,8 +601,8 @@
         },
         "jobboard.updateWhileUnfocused": {
           "type": "boolean",
-          "default": false,
-          "description": "Keep redrawing the job list while VS Code is not focused (e.g. watched on a second monitor). Off: the list is redrawn once when the window regains focus; status bar and notifications stay live.",
+          "default": true,
+          "description": "Keep the Jobs and Resources views up to date while VS Code is not focused (e.g. watched on a second monitor). A minimized window gets at most one pending redraw, so restoring it does not replay a burst of updates. Off: the views are redrawn once when the window regains focus; status bar and notifications stay live.",
           "order": 20
         },
         "jobboard.resourceSeconds": {

@@ -314,9 +314,33 @@ function tooltip(job) {
   return md;
 }
 
+// A view's tree events, never more than one that VS Code has not fetched yet. VS Code runs the view's progress bar
+// for every event; in a minimized window those animations wait and would replay as a burst when it is restored. A
+// change while an event is outstanding needs no event of its own: VS Code reads the current rows when it fetches.
+// After TREE_EVENT_TIMEOUT_MS without a fetch an event is sent anyway; forced events (the user's own actions) always.
+const TREE_EVENT_TIMEOUT_MS = 5 * 60 * 1000;
+
+class TreeEvents {
+  constructor(emitter) {
+    this.emitter = emitter;
+    this.since = 0;  // when the outstanding event was sent; 0: none
+  }
+
+  fire(force = false) {
+    if (this.since && !force && Date.now() - this.since < TREE_EVENT_TIMEOUT_MS) return;
+    this.since = Date.now();
+    this.emitter.fire();
+  }
+
+  fetched() {
+    this.since = 0;
+  }
+}
+
 class JobsProvider {
   constructor() {
     this.emitter = new vscode.EventEmitter();
+    this.events = new TreeEvents(this.emitter);
     this.onDidChangeTreeData = this.emitter.event;
     this.jobs = [];
     this.groups = [];
@@ -330,13 +354,13 @@ class JobsProvider {
     this.statusBar.command = 'jobboard.jobs.focus';
   }
 
-  // Redraw only when someone can see it. Every tree event makes VS Code show the view's progress bar, and events
-  // sent while the window is minimized queue up and replay as a burst of animations when it is restored.
+  // Redraw only while the view is visible, and (with jobboard.updateWhileUnfocused off) the window focused; at most
+  // one redraw outstanding (TreeEvents).
   render(force = false) {
     const seen = this.view && this.view.visible && (vscode.window.state.focused || config().get('updateWhileUnfocused'));
     if (seen || force) {
       this.stale = false;
-      this.emitter.fire();
+      this.events.fire(force);
     } else {
       this.stale = true;
     }
@@ -479,6 +503,7 @@ class JobsProvider {
 
   getChildren(element) {
     if (!element) {
+      this.events.fetched();
       if (this.error) {
         const item = new vscode.TreeItem(`jobrun failed: ${this.error}`);
         item.iconPath = new vscode.ThemeIcon('error');
@@ -789,7 +814,7 @@ function setFilter(provider, contextKey, text) {
   provider.filter = text.trim().replace(/\s+/g, ' ').toLowerCase();
   vscode.commands.executeCommand('setContext', contextKey, Boolean(provider.filter));
   if (!provider.filter && provider.view) provider.view.message = undefined;
-  provider.emitter.fire();
+  provider.events.fire(true);
 }
 
 // Long job names would push every row's columns far right: keep the start and the end, which tell runs apart.
@@ -1222,6 +1247,7 @@ function entryItem(entry, node, idPrefix) {
 class ResourcesProvider {
   constructor(state) {
     this.emitter = new vscode.EventEmitter();
+    this.events = new TreeEvents(this.emitter);
     this.onDidChangeTreeData = this.emitter.event;
     this.state = state;
     this.scope = state.get('resourcesScope') === 'mine' ? 'mine' : 'all';
@@ -1244,7 +1270,7 @@ class ResourcesProvider {
     this.state.update('resourcesScope', scope);
     vscode.commands.executeCommand('setContext', 'jobboard.resourcesScope', scope);
     this.describe();
-    this.emitter.fire();
+    this.events.fire(true);
   }
 
   describe() {
@@ -1279,7 +1305,7 @@ class ResourcesProvider {
       this.busy = false;
     }
     this.describe();
-    this.emitter.fire();
+    this.events.fire();
   }
 
   // The cluster's nodes, each with jobrun's measurement of it (`res`); a host that runs your jobs but that Slurm
@@ -1303,6 +1329,7 @@ class ResourcesProvider {
   }
 
   getChildren(element) {
+    if (!element) this.events.fetched();
     return filteredRows(this, element);
   }
 
@@ -1918,7 +1945,7 @@ function activate(context) {
       provider.refresh(true);
       const redraw = ['resourcesNodeDetails', 'resourcesIcon', 'resourcesGroupBy', 'resourcesShowNoAccess', 'lightColors', 'lightCustomColors', 'resourcesTextLights',
         'clusterPartitionAccess', 'clusterAssumeAccountPartitions'];
-      if (redraw.some(key => event.affectsConfiguration(`jobboard.${key}`))) resources.emitter.fire();  // regroup and recolor, no new query
+      if (redraw.some(key => event.affectsConfiguration(`jobboard.${key}`))) resources.events.fire(true);  // regroup and recolor, no new query
       else resources.refresh();
     }),
     view.onDidChangeVisibility(event => { if (event.visible) provider.refresh(true); }),

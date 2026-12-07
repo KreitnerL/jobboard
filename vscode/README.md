@@ -390,7 +390,7 @@ The **VS Code settings** (in the Settings editor, search for `@ext:kreitner.jobb
 | `jobboard.resourcesTextLights` | colored | Lights inside text (a node's row in `jobs` mode, tooltips): `colored` emoji, `shapes` (○ ◒ ●) or `none` |
 | `jobboard.resourcesShowNoAccess` · `jobboard.clusterPartitionAccess` | on · {} | Show nodes you cannot use (with a lock) when all nodes are shown; per-partition corrections, e.g. `{"gpu": true}` |
 | `jobboard.clusterAssumeAccountPartitions` | on | Where nothing better is known, a partition named after a Slurm account admits only that account |
-| `jobboard.updateWhileUnfocused` | off | Keep redrawing while VS Code is not focused (e.g. on a second monitor) |
+| `jobboard.updateWhileUnfocused` | on | Keep the views up to date while VS Code is not focused (e.g. on a second monitor); off: redraw when the window regains focus |
 | `jobboard.command` · `jobboard.registry` | | Path to `jobrun`; registry folder (`JOBRUN_HOME`) |
 
 Settings that jobrun itself uses live in the registry's `config.json`, so they hold on every machine that shares
