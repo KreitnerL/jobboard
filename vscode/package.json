@@ -3,7 +3,7 @@
   "displayName": "Job Board",
   "description": "Keep track of every job you and your coding agents start: progress, ETA, logs and problems, and the CPU, RAM and GPU use of this machine and your Slurm cluster.",
   "publisher": "kreitner",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "license": "MIT",
   "engines": {
     "vscode": "^1.80.0"
