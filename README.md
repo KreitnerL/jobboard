@@ -366,7 +366,7 @@ Waiting is separate from running: if the waiting shell dies, the job keeps runni
 
 ## Settings
 
-The **VS Code settings** (search for "Job Board") cover the dashboard:
+The **VS Code settings** (in the Settings editor, search for `@ext:kreitner.jobboard`) cover the dashboard:
 
 | Setting | Default | |
 |---|---|---|

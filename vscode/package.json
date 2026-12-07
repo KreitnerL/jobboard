@@ -1,7 +1,7 @@
 {
   "name": "jobboard",
   "displayName": "Job Board",
-  "description": "Running and finished jobs from the jobrun registry: progress, rate, ETA, logs, stop.",
+  "description": "Keep track of every job you and your coding agents start: progress, ETA, logs and problems, and the CPU, RAM and GPU use of this machine and your Slurm cluster.",
   "publisher": "kreitner",
   "version": "0.11.0",
   "license": "MIT",
@@ -9,8 +9,33 @@
     "vscode": "^1.80.0"
   },
   "categories": [
-    "Other"
+    "Machine Learning",
+    "Data Science",
+    "Visualization"
   ],
+  "keywords": [
+    "jobs",
+    "progress",
+    "eta",
+    "slurm",
+    "gpu",
+    "cluster",
+    "experiments",
+    "training",
+    "tqdm",
+    "agents",
+    "claude code",
+    "codex"
+  ],
+  "icon": "media/icon.png",
+  "galleryBanner": {
+    "color": "#1f2a52",
+    "theme": "dark"
+  },
+  "homepage": "https://github.com/KreitnerL/jobboard#readme",
+  "bugs": {
+    "url": "https://github.com/KreitnerL/jobboard/issues"
+  },
   "extensionKind": [
     "workspace"
   ],
