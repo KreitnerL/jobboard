@@ -1437,3 +1437,23 @@ def test_held_counts_each_job_at_the_larger_of_used_and_reserved():
     assert held["mem"] == 30e9 + 100e9 + 1e9 + 20e9
     assert held["gpus"] == 1
 
+
+def test_held_unmeasured_use_fills_own_slurm_allocation_first():
+    # one Slurm job holds 200 GB and 48 CPUs; sstat sees 98 GB and 44 CPUs of it, the node shows 215 GB and 46 in use
+    members = [{"cpu": 44.0, "mem": 98e9, "reserved": {"cpus": 48, "mem": 200e9, "gpus": 0, "source": "slurm"}}]
+    slurm_reserved = {"cpus": 48, "mem": 200e9, "gpus": 0}
+    node = {"cpus": 64, "cpu": 46.0, "mem": 215e9, "mem_total": 244e9, "gpu_count": 1}
+    held = jobrun_module._held(node, members, slurm_reserved)
+    assert held["cpus"] == 48
+    assert held["mem"] == 215e9  # 15 GB beyond the allocation is someone else's
+    held = jobrun_module._held({**node, "mem": 400e9}, members, slurm_reserved)
+    assert held["mem"] == 244e9  # never more than the node has
+
+
+def test_held_ignores_slurm_free_memory_on_remote_nodes():
+    # slurmd's FreeMem is MemFree: page cache reads as used
+    members = [{"cpu": 20.0, "mem": 14e9, "reserved": {"cpus": 24, "mem": 48e9, "gpus": 0, "source": "slurm"}}]
+    node = {"cpus": 48, "cpu": 20.0, "mem": 118e9, "mem_total": 244e9, "coarse": True}
+    held = jobrun_module._held(node, members, {"cpus": 24, "mem": 48e9, "gpus": 0})
+    assert held["mem"] == 48e9
+

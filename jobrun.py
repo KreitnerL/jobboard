@@ -1694,17 +1694,25 @@ def resources(rows: list[dict]) -> dict:
 
 def _held(node: dict, members: list[dict], slurm_reserved: dict) -> dict:
     """What a new job cannot have of the node: each of our jobs counts the larger of what it uses and what it reserved;
-    everything else counts the larger of what other users' Slurm jobs hold and what it uses."""
-    mine_slurm = {k: sum((m["reserved"] or {}).get(k) or 0 for m in members
-                         if (m["reserved"] or {}).get("source") == "slurm") for k in ("cpus", "mem", "gpus")}
+    everything else counts the larger of what other users' Slurm jobs hold and what it uses. Use on the node that
+    none of our jobs measurably accounts for fills the unused part of our Slurm allocations first: Slurm confines a
+    job to its allocation, and sstat misses part of what a job holds there (its page cache, processes outside the
+    measured step), so only the rest is someone else's. On a node read through Slurm (coarse) its memory in use is
+    total minus slurmd's FreeMem, which is MemFree and so counts the page cache: there only allocations count for
+    memory. Never more than the node has."""
+    slurm = [m for m in members if (m["reserved"] or {}).get("source") == "slurm"]
+    totals = {"cpus": node.get("cpus"), "mem": node.get("mem_total"), "gpus": node.get("gpu_count")}
     held = {}
     for key, used_key in (("cpus", "cpu"), ("mem", "mem"), ("gpus", None)):
         mine = sum(max((m.get(used_key) or 0) if used_key else 0, (m["reserved"] or {}).get(key) or 0) for m in members)
-        others_reserved = max(0, slurm_reserved[key] - mine_slurm[key])
+        others_reserved = max(0, slurm_reserved[key] - sum(m["reserved"].get(key) or 0 for m in slurm))
         others_used = 0
-        if used_key and node.get(used_key) is not None:
-            others_used = max(0, node[used_key] - sum(m.get(used_key) or 0 for m in members))
+        if used_key and node.get(used_key) is not None and not (key == "mem" and node.get("coarse")):
+            headroom = sum(max(0, (m["reserved"].get(key) or 0) - (m.get(used_key) or 0)) for m in slurm)
+            others_used = max(0, node[used_key] - sum(m.get(used_key) or 0 for m in members) - headroom)
         held[key] = mine + max(others_reserved, others_used)
+        if totals[key]:
+            held[key] = min(held[key], totals[key])
     return held
 
 
