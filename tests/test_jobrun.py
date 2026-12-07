@@ -1262,7 +1262,7 @@ def test_cluster_shows_each_gpu_free_light_or_busy(tmp_path, monkeypatch):
         ("busy", ["alice"], None), ("light", ["me"], None), ("light", ["me"], None), ("free", [], 3)]
     assert g[1]["vram"] == 20 * 2 ** 30 and g[1]["vram_total"] == 80 * 2 ** 30 and g[1]["measured"]
     # one light, that of the freest GPU; the use of your two measured GPUs (alice's cannot be measured)
-    assert jobrun_module.gpu_summary(g) == ("🟢", "VRAM 40/160G  UTL 30%")
+    assert jobrun_module.gpu_summary(g) == ("○", "VRAM 40/160G  UTL 30%")
     assert jobrun_module.fmt_vram(4.66 * 2 ** 30, 48 * 2 ** 30) == "VRAM 4.7/48G"
     ws = nodes["ws"]["gpu_list"]  # this machine, measured through NVML: by index, other users' processes included
     assert [(x["index"], x["state"], x["measured"]) for x in ws] == [(0, "busy", True), (1, "free", True)]

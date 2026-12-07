@@ -883,10 +883,37 @@ function gpuFraction(gpu) {
   return Math.max(gpu.util / 100, gpu.vram_total ? gpu.vram / gpu.vram_total : 0);
 }
 
-// Each GPU's state from `jobrun cluster` (node_gpus and GPU_BUSY in jobrun.py): its emoji and light color.
-const GPU_LIGHTS = { free: ['🟢', 'green'], light: ['🟠', 'orange'], busy: ['🔴', 'red'] };
-const GPU_RULE = 'Each GPU: 🟢 free, 🟠 held with utilization and VRAM below 50%, 🔴 either at 50% or more, or held ' +
-  'by a job whose use cannot be measured (other users\' Slurm jobs).';
+// Each GPU's state from `jobrun cluster` (node_gpus and GPU_BUSY in jobrun.py): its light state.
+const GPU_LIGHTS = { free: [null, 'free'], light: [null, 'light'], busy: [null, 'busy'] };
+
+// A light in text (node rows, tooltips), as jobboard.resourcesTextLights says: a colored emoji (blue and yellow
+// for the color-blind scheme), a shape (empty, half, full, dashed) or nothing.
+const TEXT_LIGHTS = {
+  colored: { free: '🟢', light: '🟠', busy: '🔴', grey: '⚪' },
+  coloredBlind: { free: '🔵', light: '🟡', busy: '🔴', grey: '⚪' },
+  shapes: { free: '○', light: '◒', busy: '●', grey: '◌' },
+};
+
+function textLight(state) {
+  const mode = config().get('resourcesTextLights');
+  if (mode === 'none') return '';
+  if (mode === 'shapes') return TEXT_LIGHTS.shapes[state];
+  return TEXT_LIGHTS[config().get('lightColors') === 'colorBlind' ? 'coloredBlind' : 'colored'][state];
+}
+
+// The rule a light follows, with the lights as text shows them, or in words.
+function lightRule() {
+  const [free, light, busy] = ['free', 'light', 'busy'].map(textLight);
+  return free ? `${free} up to 20% taken, ${light} up to 80%, ${busy} above.`
+    : 'A light is empty up to 20% taken, half full up to 80%, full above.';
+}
+
+function gpuRule() {
+  const [free, light, busy] = ['free', 'light', 'busy'].map(textLight);
+  return (free ? `Each GPU: ${free} free, ${light} held with utilization and VRAM below 50%, ${busy} either at 50% or more`
+    : 'Each GPU: empty when free, half full when held with utilization and VRAM below 50%, full when either is at 50% or more') +
+    ', or held by a job whose use cannot be measured (other users\' Slurm jobs).';
+}
 
 // A node's GPUs, one entry each; a host Slurm does not list has only jobrun's NVML measurement of it.
 function gpuList(node) {
@@ -938,17 +965,93 @@ function gpuDescription(gpu) {
     gpu.measured && gpu.state !== 'free' && gpu.util != null ? `UTL ${Math.round(gpu.util)}%` : ''].filter(Boolean).join(' · ');
 }
 
-const LIGHTS = [[0.2, '🟢', 'green'], [0.8, '🟠', 'orange'], [Infinity, '🔴', 'red']];
-const LIGHT_RULE = '🟢 up to 20% taken, 🟠 up to 80%, 🔴 above.';
+// A light shows how full something is by its shape, so it reads without color: an empty ring (free), a lower half
+// (light), a full disc (busy), a dashed ring (unknown or unavailable). Its color comes from jobboard.lightColors.
+const LIGHTS = [[0.2, 'free'], [0.8, 'light'], [Infinity, 'busy']];
 
-// [emoji, color name] of a fraction taken
+// [text light, state] of a fraction taken
 function light(fraction) {
-  return fraction == null ? ['⚪', 'grey'] : LIGHTS.find(([limit]) => fraction <= limit + 1e-9).slice(1);
+  const state = fraction == null ? 'grey' : LIGHTS.find(([limit]) => fraction <= limit + 1e-9)[1];
+  return [textLight(state), state];
 }
 
-// A traffic light as an SVG with a fixed color: a colored ThemeIcon turns white in a selected row.
-function lightIcon(color, size) {
-  const file = theme => vscode.Uri.file(path.join(extensionPath, 'media', 'lights', `${color}-${size}-${theme}.svg`));
+// Light colors per state as [dark theme, light theme].
+const LIGHT_PALETTES = {
+  trafficLight: { free: ['#a3d9a5', '#5fae66'], light: ['#f5c28a', '#e0954a'], busy: ['#ee6b6b', '#d64545'] },
+  colorBlind: { free: ['#9cc8f0', '#4a8fd0'], light: ['#f3d27c', '#d6a21e'], busy: ['#ee93a6', '#cf5f78'] },
+  vivid: { free: ['#89d185', '#388a34'], light: ['#d18616', '#d18616'], busy: ['#f14c4c', '#e51400'] },
+};
+const LIGHT_GREY = ['#8f8f8f', '#8a8a8a'];
+
+// The chosen palette; with "custom", each color of jobboard.lightCustomColors that is valid ("#rrggbb" for both
+// themes, or [dark, light]), the traffic light's otherwise.
+function lightColors() {
+  const name = config().get('lightColors');
+  const custom = name === 'custom' ? config().get('lightCustomColors') || {} : {};
+  const palette = LIGHT_PALETTES[name] || LIGHT_PALETTES.trafficLight;
+  const hex = c => typeof c === 'string' && /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(c.trim());
+  const pick = value => {
+    const pair = typeof value === 'string' ? [value, value] : value;
+    return Array.isArray(pair) && pair.length === 2 && pair.every(hex) ? pair.map(c => c.trim()) : null;
+  };
+  const colors = { grey: LIGHT_GREY };
+  for (const state of ['free', 'light', 'busy']) colors[state] = pick(custom[state]) || palette[state];
+  return colors;
+}
+
+// The lower half of a circle of radius r around (8, 8), as two Bezier quarter circles (no arc flags to misread).
+function lowerHalf(r) {
+  const k = 0.5523 * r;
+  const f = n => +n.toFixed(3);
+  return `M${f(8 - r)} 8C${f(8 - r)} ${f(8 + k)} ${f(8 - k)} ${f(8 + r)} 8 ${f(8 + r)}` +
+    `C${f(8 + k)} ${f(8 + r)} ${f(8 + r)} ${f(8 + k)} ${f(8 + r)} 8Z`;
+}
+
+// A light's SVG: large (a node), small (a resource) or lock (a node you cannot use; its body fills the same way).
+function lightSvg(state, size, color) {
+  let body;
+  if (size === 'lock') {
+    const shackle = `<path d="M5 7.5V5.2a3 3 0 0 1 6 0v2.3" fill="none" stroke="${color}" stroke-width="1.6"/>`;
+    const outline = `<rect x="3.2" y="7.7" width="9.6" height="6.6" rx="1.1" fill="none" stroke="${color}" stroke-width="1.4"/>`;
+    body = shackle + (state === 'busy' || state === 'grey' ? `<rect x="2.5" y="7" width="11" height="8" rx="1.5" fill="${color}"/>`
+      : outline + (state === 'light' ? `<rect x="3.2" y="11" width="9.6" height="3.3" rx="0.6" fill="${color}"/>` : ''));
+  } else {
+    const [r, stroke] = size === 'large' ? [7, 1.5] : [4.5, 1.3];
+    const ring = dash => `<circle cx="8" cy="8" r="${r - stroke / 2}" fill="none" stroke="${color}" stroke-width="${stroke}"${dash}/>`;
+    body = state === 'busy' ? `<circle cx="8" cy="8" r="${r}" fill="${color}"/>`
+      : state === 'light' ? `<path d="${lowerHalf(r)}" fill="${color}"/>${ring('')}`
+        : ring(state === 'grey' ? ' stroke-dasharray="2 1.6"' : '');
+  }
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">${body}</svg>`;
+}
+
+// Light icons are written once per palette to their own folder, so that a new palette gets new file names (VS Code
+// caches icons by path); folders of other palettes are removed.
+let lightRoot = '';
+const lightFolder = { key: null, dir: null, written: new Set() };
+
+function lightIcon(state, size) {
+  const colors = lightColors();
+  const key = JSON.stringify(colors);
+  if (lightFolder.key !== key) {
+    const hash = require('crypto').createHash('sha1').update(key).digest('hex').slice(0, 10);
+    const dir = path.join(lightRoot || path.join(os.tmpdir(), 'jobboard-lights'), hash);
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      for (const other of fs.readdirSync(path.dirname(dir))) {
+        if (other !== hash) fs.rmSync(path.join(path.dirname(dir), other), { recursive: true, force: true });
+      }
+    } catch (err) { /* icons are written below or fail visibly as missing icons */ }
+    Object.assign(lightFolder, { key, dir, written: new Set() });
+  }
+  const file = theme => {
+    const name = path.join(lightFolder.dir, `${state}-${size}-${theme}.svg`);
+    if (!lightFolder.written.has(name)) {
+      try { fs.writeFileSync(name, lightSvg(state, size, colors[state][theme === 'dark' ? 0 : 1])); } catch (err) { /* see above */ }
+      lightFolder.written.add(name);
+    }
+    return vscode.Uri.file(name);
+  };
   return { light: file('light'), dark: file('dark') };
 }
 
@@ -999,6 +1102,15 @@ const NODE_GROUPINGS = {
 const NODE_ICONS = {
   worst: 'Fullest of CPU, RAM and GPU', best: 'Emptiest of CPU, RAM and GPU',
   gpu: 'GPU (nodes without GPUs: fuller of CPU and RAM)', cpu: 'CPU only', ram: 'RAM only',
+};
+const LIGHT_SCHEMES = {
+  trafficLight: ['Traffic light', 'pastel green, orange, red'],
+  colorBlind: ['Color-blind friendly', 'pastel blue, amber, rose'],
+  vivid: ['Vivid', 'saturated green, orange, red'],
+  custom: ['Custom…', 'your colors in jobboard.lightCustomColors'],
+};
+const TEXT_LIGHT_MODES = {
+  colored: ['Colored', '🟢 🟠 🔴'], shapes: ['Shapes', '○ ◒ ●'], none: ['None', 'only the icons'],
 };
 const NODE_DETAILS = {
   resources: 'CPU, RAM and GPU rows, each with the jobs that hold it',
@@ -1377,8 +1489,8 @@ class ResourcesProvider {
         continue;
       }
       const gpus = key === 'gpus' ? gpuSummary(gpuList(node)) : null;
-      const lamp = !node.available ? '⚪' : gpus ? GPU_LIGHTS[gpus.state][0] : light(f[key])[0];
-      cells.push(`${lamp} ${label}`, right(fmt(nodeHeld(node, key))), `/${node[key] != null ? fmt(node[key]) : '?'}`,
+      const lamp = textLight(!node.available ? 'grey' : gpus ? gpus.state : light(f[key])[1]);
+      cells.push(lamp ? `${lamp} ${label}` : label, right(fmt(nodeHeld(node, key))), `/${node[key] != null ? fmt(node[key]) : '?'}`,
         gpus ? [node.gpu_types.join('+'), gpus.text].filter(Boolean).join(' · ') : '');
     }
     // the state first in the last column: in a narrow sidebar the end of a row is cut off
@@ -1408,17 +1520,17 @@ class ResourcesProvider {
       const name = key === 'gpus' ? `GPUs (${node.gpu_types.join(', ') || 'model unknown'})` : label;
       const used = this.usedText(node, key);
       const gpus = key === 'gpus' ? gpuSummary(gpuList(node)) : null;
-      const lamp = !node.available ? '' : gpus ? GPU_LIGHTS[gpus.state][0] : light(f[key])[0];
-      md.appendMarkdown(`${lamp} ${name}: taken \`${fmt(nodeHeld(node, key))}\` of \`${node[key] != null ? fmt(node[key]) : '?'}\`` +
+      const lamp = !node.available ? '' : textLight(gpus ? gpus.state : light(f[key])[1]);
+      md.appendMarkdown(`${lamp ? `${lamp} ` : ''}${name}: taken \`${fmt(nodeHeld(node, key))}\` of \`${node[key] != null ? fmt(node[key]) : '?'}\`` +
         ` · allocated \`${fmt(node[`${key}_alloc`] || 0)}\`${gpus ? (gpus.text ? ` · ${gpus.text}` : '') : used ? ` · ${used}` : ''}  \n`);
       if (key === 'gpus' && gpuList(node).length > 1) {
         for (const gpu of gpuList(node)) {
-          md.appendMarkdown(`&nbsp;&nbsp;${GPU_LIGHTS[gpu.state][0]} GPU${gpu.index != null ? ` ${gpu.index}` : ''}: ${gpuDescription(gpu)}  \n`);
+          md.appendMarkdown(`&nbsp;&nbsp;${textLight(gpu.state)} GPU${gpu.index != null ? ` ${gpu.index}` : ''}: ${gpuDescription(gpu)}  \n`);
         }
       }
     }
     if (node.load != null) md.appendMarkdown(`load average (slurmd, minutes old): \`${node.load}\`  \n`);
-    md.appendMarkdown(`\n${LIGHT_RULE} ${node.gpus ? `${GPU_RULE} ` : ''}` + (node.res
+    md.appendMarkdown(`\n${lightRule()} ${node.gpus ? `${gpuRule()} ` : ''}` + (node.res
       ? 'Taken: each of your jobs counts the larger of what it uses and what it reserved; everything else the larger of ' +
         'what other users\' Slurm jobs hold and what it uses.' +
         (node.res.coarse ? ' CPU and RAM use come from slurmd (load average, free memory) and lag by minutes; when your jobs ' +
@@ -1462,7 +1574,7 @@ class ResourcesProvider {
         `${label}: ${fmt(nodeHeld(node, key))} of ${node[key] != null ? fmt(node[key]) : '?'}${unit} taken; ${alloc} allocated by Slurm` +
         `${shown ? `, ${shown}` : ''}.\n` + (key === 'cpus' ? 'CPUs are hardware threads, as Slurm counts them.\n' : '') +
         'Expand for the jobs that hold it; yours show used/reserved.\n' +
-        (gpus ? `${GPU_RULE} With several GPUs the light is that of the freest.` : LIGHT_RULE),
+        (gpus ? `${gpuRule()} With several GPUs the light is that of the freest.` : lightRule()),
         lightIcon(!node.available ? 'grey' : gpus ? GPU_LIGHTS[gpus.state][1] : light(f[key])[1], 'small'));
       if (holders.length || other || (node.used && !node.res)) item.collapsibleState = vscode.TreeItemCollapsibleState.Collapsed;
       item.owner = node;
@@ -1474,7 +1586,7 @@ class ResourcesProvider {
       const fraction = gpu.measured || gpu.state === 'free' ? gpuUse(gpu) : null;
       const label = gpu.index != null ? `GPU ${gpu.index}` : 'GPU';
       const item = resourceItem(`${id}:gpu-entry${i}`, label, fraction, gpuDescription(gpu),
-        `${label}${gpu.model ? ` (${gpu.model})` : ''}: ${gpuDescription(gpu)}\n${GPU_RULE}` +
+        `${label}${gpu.model ? ` (${gpu.model})` : ''}: ${gpuDescription(gpu)}\n${gpuRule()}` +
         (gpu.index == null && gpu.state !== 'free' ? '\nSlurm does not say which index a job holds.' : ''),
         lightIcon(node.available ? GPU_LIGHTS[gpu.state][1] : 'grey', 'small'));
       if (node.res && gpu.index != null && gpu.measured && gpu.state !== 'free') {  // the jobs on it, from jobrun res
@@ -1685,6 +1797,29 @@ async function copySlurm(provider, item, kind) {
   vscode.window.setStatusBarMessage(`$(clippy) ${kind === 'srun' ? 'srun command' : 'sbatch header'} for ${what} copied`, 4000);
 }
 
+// The palette button: what a node's light shows, and the lights' colors, in one list.
+async function pickLights() {
+  const icon = config().get('resourcesIcon');
+  const scheme = config().get('lightColors');
+  const textMode = config().get('resourcesTextLights');
+  const section = label => ({ label, kind: vscode.QuickPickItemKind.Separator });
+  const items = [
+    section("A node's light shows"),
+    ...Object.entries(NODE_ICONS).map(([value, label]) => ({ label, value, key: 'resourcesIcon',
+      description: value === icon ? '(current)' : '' })),
+    section('Colors (the shape shows the state: ○ free, ◒ partly taken, ● full)'),
+    ...Object.entries(LIGHT_SCHEMES).map(([value, [label, colors]]) => ({ label, value, key: 'lightColors',
+      description: `${colors}${value === scheme ? ' (current)' : ''}` })),
+    section('Lights in text (node rows, tooltips)'),
+    ...Object.entries(TEXT_LIGHT_MODES).map(([value, [label, example]]) => ({ label, value, key: 'resourcesTextLights',
+      description: `${example}${value === textMode ? ' (current)' : ''}` })),
+  ];
+  const picked = await vscode.window.showQuickPick(items, { title: 'Lights in the Resources view' });
+  if (!picked) return;
+  await config().update(picked.key, picked.value, vscode.ConfigurationTarget.Global);
+  if (picked.value === 'custom') vscode.commands.executeCommand('workbench.action.openSettings', 'jobboard.lightCustomColors');
+}
+
 async function pickSetting(key, options, title) {
   const current = config().get(key);
   const picked = await vscode.window.showQuickPick(Object.entries(options).map(([value, label]) => ({
@@ -1721,6 +1856,7 @@ function offerSetup(context) {
 
 function activate(context) {
   extensionPath = context.extensionPath;
+  lightRoot = path.join((context.globalStorageUri || {}).fsPath || path.join(os.tmpdir(), 'jobboard'), 'lights');
   for (const file of [['bundle', 'bin', 'jobrun'], ['bundle', 'jobrun.py']]) {
     try { fs.chmodSync(path.join(extensionPath, ...file), 0o755); } catch (err) { /* not bundled (development) */ }
   }
@@ -1774,13 +1910,13 @@ function activate(context) {
     vscode.commands.registerCommand('jobboard.resourcesNodeDetails', () => pickSetting('resourcesNodeDetails', NODE_DETAILS, 'Expanding a node shows')),
     vscode.commands.registerCommand('jobboard.copySrun', item => copySlurm(resources, item, 'srun')),
     vscode.commands.registerCommand('jobboard.copySbatch', item => copySlurm(resources, item, 'sbatch')),
-    vscode.commands.registerCommand('jobboard.resourcesIcon', () => pickSetting('resourcesIcon', NODE_ICONS, "A node's icon color shows")),
+    vscode.commands.registerCommand('jobboard.resourcesIcon', pickLights),
     vscode.workspace.onDidChangeConfiguration(async event => {
       if (!event.affectsConfiguration('jobboard')) return;
       schedule();
       if (Object.keys(SHARED_SETTINGS).some(key => event.affectsConfiguration(`jobboard.${key}`))) await syncSharedSettings(event);
       provider.refresh(true);
-      const redraw = ['resourcesNodeDetails', 'resourcesIcon', 'resourcesGroupBy', 'resourcesShowNoAccess',
+      const redraw = ['resourcesNodeDetails', 'resourcesIcon', 'resourcesGroupBy', 'resourcesShowNoAccess', 'lightColors', 'lightCustomColors', 'resourcesTextLights',
         'clusterPartitionAccess', 'clusterAssumeAccountPartitions'];
       if (redraw.some(key => event.affectsConfiguration(`jobboard.${key}`))) resources.emitter.fire();  // regroup and recolor, no new query
       else resources.refresh();

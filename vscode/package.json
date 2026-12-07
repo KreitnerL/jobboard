@@ -128,7 +128,7 @@
       },
       {
         "command": "jobboard.resourcesIcon",
-        "title": "Node Icon Shows…",
+        "title": "Lights: What They Show and Colors…",
         "icon": "$(symbol-color)"
       },
       {
@@ -619,7 +619,53 @@
             "CPU cores only.",
             "RAM only."
           ],
-          "markdownDescription": "What the color of a node's icon in the Resources view shows (also with the button in the view's title bar): green up to 20% taken, orange up to 80%, red above. On nodes that run your jobs, each of your jobs counts the larger of what it uses and what it reserved; elsewhere Slurm's allocation counts. A GPU counts the larger of its utilization and VRAM in use. Each resource also has its own light."
+          "markdownDescription": "What a node's light in the Resources view shows (also with the palette button in the view's title bar): an empty ring up to 20% taken, a half-filled one up to 80%, a full disc above; colors in `#jobboard.lightColors#`. On nodes that run your jobs, each of your jobs counts the larger of what it uses and what it reserved; elsewhere Slurm's allocation counts. A GPU counts the larger of its utilization and VRAM in use. Each resource also has its own light."
+        },
+        "jobboard.lightColors": {
+          "type": "string",
+          "enum": [
+            "trafficLight",
+            "colorBlind",
+            "vivid",
+            "custom"
+          ],
+          "default": "trafficLight",
+          "order": 21,
+          "enumDescriptions": [
+            "Pastel green, orange and red.",
+            "Pastel blue, amber and rose: free stays apart from the others also with red-green color blindness.",
+            "Saturated green, orange and red.",
+            "The colors in #jobboard.lightCustomColors#; any one missing or invalid from the traffic light."
+          ],
+          "markdownDescription": "The colors of the lights in the Resources view (also with the palette button in the view's title bar). Their shape tells the state without color: an empty ring is free, a half-filled one partly taken, a full disc (nearly) full, a dashed ring unknown or unavailable."
+        },
+        "jobboard.resourcesTextLights": {
+          "type": "string",
+          "enum": [
+            "colored",
+            "shapes",
+            "none"
+          ],
+          "default": "colored",
+          "order": 21,
+          "enumDescriptions": [
+            "Colored emoji: 🟢 🟠 🔴 (🔵 🟡 🔴 with the colorBlind colors).",
+            "Shapes in the text color: ○ free, ◒ partly taken, ● full.",
+            "No lights in text; the icons still show them."
+          ],
+          "markdownDescription": "The lights inside text in the Resources view: in each CPU, RAM and GPU column of a node's row (with `#jobboard.resourcesNodeDetails#` `jobs`) and in tooltips. Text cannot show the drawn icons, so these are emoji or characters (also with the palette button in the view's title bar)."
+        },
+        "jobboard.lightCustomColors": {
+          "type": "object",
+          "default": {},
+          "order": 21,
+          "properties": {
+            "free": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Color of a free light." },
+            "light": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Color of a partly taken light." },
+            "busy": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Color of a full light." }
+          },
+          "additionalProperties": false,
+          "markdownDescription": "The light colors when `#jobboard.lightColors#` is `custom`, as `#rrggbb` for both themes or `[dark theme, light theme]`, e.g. `{\"free\": \"#7fb3d5\", \"busy\": [\"#f1948a\", \"#c0392b\"]}`."
         },
         "jobboard.clusterAssumeAccountPartitions": {
           "type": "boolean",

@@ -1315,7 +1315,18 @@ def node_gpus(node: dict, measured: list[dict] | None = None) -> list[dict]:
     return gpus + [entry(slot) for slot in free]
 
 
-GPU_LIGHT = {"free": "🟢", "light": "🟠", "busy": "🔴"}
+# A GPU's state as a fill level, readable without color: empty free, half light, full busy. In a terminal also in the
+# Job Board's default (pastel traffic light) colors.
+GPU_LIGHT = {"free": "○", "light": "◒", "busy": "●"}
+LIGHT_RGB = {"free": (122, 196, 127), "light": (235, 167, 94), "busy": (230, 82, 82)}
+
+
+def paint(state: str, text: str) -> str:
+    """text in the light color of state, when stdout is a terminal and NO_COLOR is not set."""
+    if not sys.stdout.isatty() or os.environ.get("NO_COLOR") or state not in LIGHT_RGB:
+        return text
+    r, g, b = LIGHT_RGB[state]
+    return f"\033[38;2;{r};{g};{b}m{text}\033[0m"
 
 
 def gpu_summary(gpus: list[dict]) -> tuple[str, str]:
@@ -1331,7 +1342,7 @@ def gpu_summary(gpus: list[dict]) -> tuple[str, str]:
         utils = [g["util"] for g in measured if g.get("util") is not None]
         if utils:
             parts.append(f"UTL {sum(utils) / len(utils):.0f}%")
-    return GPU_LIGHT[state], "  ".join(parts)
+    return paint(state, GPU_LIGHT[state]), "  ".join(parts)
 
 
 def fmt_vram(used: float | None, total: float | None) -> str:
@@ -3186,7 +3197,7 @@ def cmd_cluster(args) -> int:
 
 def fmt_gpu(gpu: dict) -> str:
     """One GPU of `jobrun cluster -j`: light, index, model, holder, VRAM and utilization where measured."""
-    parts = [f"{GPU_LIGHT[gpu['state']]} GPU{'' if gpu['index'] is None else ' ' + str(gpu['index'])}", gpu.get("model") or ""]
+    parts = [f"{paint(gpu['state'], GPU_LIGHT[gpu['state']])} GPU{'' if gpu['index'] is None else ' ' + str(gpu['index'])}", gpu.get("model") or ""]
     if gpu["state"] == "free":
         parts.append("free" + (" (other users' processes not seen)" if gpu.get("unseen") else ""))
     else:

@@ -381,7 +381,9 @@ The **VS Code settings** (search for "Job Board") cover the dashboard:
 | `refreshSeconds` · `resourceSeconds` | 10 · 15 | How often the job list and the Resources view refresh |
 | `resourcesNodeDetails` | resources | Expanding a node in the Resources view shows `resources` (CPU, RAM, GPU rows with the jobs below) or `jobs` (the jobs directly; the node's row shows the resources) |
 | `resourcesGroupBy` | sharedPartitions | How the Resources view groups nodes: `sharedPartitions`, `partitions`, `gpuType` or `none` |
-| `resourcesIcon` | worst | What a node's icon color shows: `worst`, `best`, `gpu`, `cpu` or `ram` |
+| `resourcesIcon` | worst | What a node's light shows: `worst`, `best`, `gpu`, `cpu` or `ram` |
+| `lightColors` · `lightCustomColors` | trafficLight · {} | Light colors: `trafficLight` (pastel), `colorBlind` (blue, amber, rose), `vivid` or `custom` with your own `{"free", "light", "busy"}` colors. The shape tells the state without color: ○ free, ◒ partly taken, ● full |
+| `resourcesTextLights` | colored | Lights inside text (a node's row in `jobs` mode, tooltips): `colored` emoji, `shapes` (○ ◒ ●) or `none` |
 | `resourcesShowNoAccess` · `clusterPartitionAccess` | on · {} | Show nodes you cannot use (with a lock) when all nodes are shown; per-partition corrections, e.g. `{"gpu": true}` |
 | `clusterAssumeAccountPartitions` | on | Where nothing better is known, a partition named after a Slurm account admits only that account |
 | `updateWhileUnfocused` | off | Keep redrawing while VS Code is not focused (e.g. on a second monitor) |
