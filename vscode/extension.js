@@ -883,6 +883,61 @@ function gpuFraction(gpu) {
   return Math.max(gpu.util / 100, gpu.vram_total ? gpu.vram / gpu.vram_total : 0);
 }
 
+// Each GPU's state from `jobrun cluster` (node_gpus and GPU_BUSY in jobrun.py): its emoji and light color.
+const GPU_LIGHTS = { free: ['🟢', 'green'], light: ['🟠', 'orange'], busy: ['🔴', 'red'] };
+const GPU_RULE = 'Each GPU: 🟢 free, 🟠 held with utilization and VRAM below 50%, 🔴 either at 50% or more, or held ' +
+  'by a job whose use cannot be measured (other users\' Slurm jobs).';
+
+// A node's GPUs, one entry each; a host Slurm does not list has only jobrun's NVML measurement of it.
+function gpuList(node) {
+  if (node.gpu_list) return node.gpu_list;
+  return ((node.res || {}).gpus || []).map(g => ({ index: g.index, model: g.name, util: g.util, vram: g.vram,
+    vram_total: g.vram_total, users: [], slurm_id: null, mine: false, measured: true,
+    state: gpuFraction(g) >= 0.5 ? 'busy' : g.util > 0 ? 'light' : 'free' }));
+}
+
+// VRAM 4.7/48G: in use of the total, both in the total's unit.
+function vramText(used, total) {
+  if (used == null) return '';
+  if (!total) return `VRAM ${bytes(used)}`;
+  const [unit, scale] = [['T', 2 ** 40], ['G', 2 ** 30], ['M', 2 ** 20], ['K', 1024]].find(([u, s]) => total >= s || u === 'K');
+  const value = used / scale;
+  return `VRAM ${value < 10 ? value.toFixed(1) : Math.round(value)}/${Math.round(total / scale)}${unit}`;
+}
+
+// One light for a node's GPUs, that of its freest GPU; the use of its measured GPUs (VRAM of their total, mean
+// utilization); and a bar fraction (a held GPU that cannot be measured counts full).
+function gpuSummary(gpus) {
+  const order = ['free', 'light', 'busy'];
+  const state = gpus.length ? gpus.map(g => g.state).sort((a, b) => order.indexOf(a) - order.indexOf(b))[0] : 'free';
+  const measured = gpus.filter(g => g.measured && g.state !== 'free');
+  const parts = [];
+  if (measured.length) {
+    const totals = measured.filter(g => g.vram_total);
+    parts.push(vramText(measured.reduce((s, g) => s + (g.vram || 0), 0),
+      totals.length === measured.length ? totals.reduce((s, g) => s + g.vram_total, 0) : null));
+    const utils = measured.filter(g => g.util != null);
+    if (utils.length) parts.push(`UTL ${Math.round(utils.reduce((s, g) => s + g.util, 0) / utils.length)}%`);
+  }
+  const fractions = gpus.map(gpuUse);
+  return { state, text: parts.filter(Boolean).join(' · '),
+    fraction: fractions.length ? fractions.reduce((s, v) => s + v, 0) / fractions.length : null };
+}
+
+// How much of one GPU is used: the larger of utilization and VRAM in use; free 0, held but not measurable 1.
+function gpuUse(gpu) {
+  if (gpu.state === 'free') return 0;
+  if (!gpu.measured) return 1;
+  return Math.max((gpu.util || 0) / 100, gpu.vram_total ? (gpu.vram || 0) / gpu.vram_total : 0);
+}
+
+function gpuDescription(gpu) {
+  const holder = ((gpu.users || []).join(', ') + (gpu.slurm_id ? ` (job ${gpu.slurm_id})` : '')).trim();
+  return [gpu.state === 'free' ? `free${gpu.unseen ? ' (other users\' processes not seen)' : ''}` : holder || 'held',
+    gpu.model || '', gpu.measured && gpu.state !== 'free' ? vramText(gpu.vram, gpu.vram_total) : '',
+    gpu.measured && gpu.state !== 'free' && gpu.util != null ? `UTL ${Math.round(gpu.util)}%` : ''].filter(Boolean).join(' · ');
+}
+
 const LIGHTS = [[0.2, '🟢', 'green'], [0.8, '🟠', 'orange'], [Infinity, '🔴', 'red']];
 const LIGHT_RULE = '🟢 up to 20% taken, 🟠 up to 80%, 🔴 above.';
 
@@ -1008,8 +1063,8 @@ function amountText(entry, key) {
 function gpuText(entry) {
   const m = measuredOf(entry);
   const reserved = reservedOf(entry, 'gpus');
-  return [reserved ? `${cores(reserved)} GPU` : '', m && m.gpu_util != null ? `${Math.round(m.gpu_util)}%` : '',
-    m && m.vram ? `VRAM ${bytes(m.vram)}` : ''].filter(Boolean).join(' · ');
+  return [reserved ? `${cores(reserved)} GPU` : '', m && m.vram ? `VRAM ${bytes(m.vram)}` : '',
+    m && m.gpu_util != null ? `UTL ${Math.round(m.gpu_util)}%` : ''].filter(Boolean).join(' · ');
 }
 
 function entryName(entry) {
@@ -1311,8 +1366,8 @@ class ResourcesProvider {
     const mine = entries.filter(e => e.mine).length;
     const counts = [entries.length ? `${entries.length} job${entries.length === 1 ? '' : 's'}${mine && mine < entries.length ? ` (${mine} yours)` : ''}` : '',
       (node.pending || []).length ? `${node.pending.length} queued` : ''].filter(Boolean).join(' · ');
-    const notes = [node.local ? 'this machine' : '', node.usable ? '' : '🔒 no access', node.available ? '' : `⛔ ${node.state}`,
-      node.usable && node.useAccounts.length ? `-A ${node.useAccounts.join(' / ')}` : ''].filter(Boolean).join(' · ');
+    const notes = [node.local ? 'this machine' : '', node.usable ? '' : '🔒 no access', node.available ? '' : `⛔ ${node.state}`]
+      .filter(Boolean).join(' · ');
     if (nodeDetails() !== 'jobs') return [[notes, counts].filter(Boolean).join(' · ')];
     const f = nodeFractions(node);
     const cells = [];
@@ -1321,8 +1376,10 @@ class ResourcesProvider {
         cells.push('', '', '', '');
         continue;
       }
-      cells.push(`${node.available ? light(f[key])[0] : '⚪'} ${label}`, right(fmt(nodeHeld(node, key))),
-        `/${node[key] != null ? fmt(node[key]) : '?'}`, key === 'gpus' ? node.gpu_types.join('+') : '');
+      const gpus = key === 'gpus' ? gpuSummary(gpuList(node)) : null;
+      const lamp = !node.available ? '⚪' : gpus ? GPU_LIGHTS[gpus.state][0] : light(f[key])[0];
+      cells.push(`${lamp} ${label}`, right(fmt(nodeHeld(node, key))), `/${node[key] != null ? fmt(node[key]) : '?'}`,
+        gpus ? [node.gpu_types.join('+'), gpus.text].filter(Boolean).join(' · ') : '');
     }
     // the state first in the last column: in a narrow sidebar the end of a row is cut off
     return [...cells, [notes, counts].filter(Boolean).join(' · ')];
@@ -1350,11 +1407,18 @@ class ResourcesProvider {
       if (key === 'gpus' && !node.gpus) continue;
       const name = key === 'gpus' ? `GPUs (${node.gpu_types.join(', ') || 'model unknown'})` : label;
       const used = this.usedText(node, key);
-      md.appendMarkdown(`${node.available ? light(f[key])[0] : ''} ${name}: taken \`${fmt(nodeHeld(node, key))}\` of \`${node[key] != null ? fmt(node[key]) : '?'}\`` +
-        ` · allocated \`${fmt(node[`${key}_alloc`] || 0)}\`${used ? ` · ${used}` : ''}  \n`);
+      const gpus = key === 'gpus' ? gpuSummary(gpuList(node)) : null;
+      const lamp = !node.available ? '' : gpus ? GPU_LIGHTS[gpus.state][0] : light(f[key])[0];
+      md.appendMarkdown(`${lamp} ${name}: taken \`${fmt(nodeHeld(node, key))}\` of \`${node[key] != null ? fmt(node[key]) : '?'}\`` +
+        ` · allocated \`${fmt(node[`${key}_alloc`] || 0)}\`${gpus ? (gpus.text ? ` · ${gpus.text}` : '') : used ? ` · ${used}` : ''}  \n`);
+      if (key === 'gpus' && gpuList(node).length > 1) {
+        for (const gpu of gpuList(node)) {
+          md.appendMarkdown(`&nbsp;&nbsp;${GPU_LIGHTS[gpu.state][0]} GPU${gpu.index != null ? ` ${gpu.index}` : ''}: ${gpuDescription(gpu)}  \n`);
+        }
+      }
     }
     if (node.load != null) md.appendMarkdown(`load average (slurmd, minutes old): \`${node.load}\`  \n`);
-    md.appendMarkdown(`\n${LIGHT_RULE} ` + (node.res
+    md.appendMarkdown(`\n${LIGHT_RULE} ${node.gpus ? `${GPU_RULE} ` : ''}` + (node.res
       ? 'Taken: each of your jobs counts the larger of what it uses and what it reserved; everything else the larger of ' +
         'what other users\' Slurm jobs hold and what it uses.' +
         (node.res.coarse ? ' CPU and RAM use come from slurmd (load average, free memory) and lag by minutes; when your jobs ' +
@@ -1389,25 +1453,35 @@ class ResourcesProvider {
       const other = key !== 'gpus' && res.other;
       const used = this.usedText(node, key);
       const alloc = fmt(node[`${key}_alloc`] || 0);
-      const item = resourceItem(`${id}:${key}`, key === 'gpus' && (res.gpus || []).length ? 'GPUs' : label, f[key],
-        [`${fmt(nodeHeld(node, key))}/${node[key] != null ? fmt(node[key]) : '?'}${unit}`, key === 'gpus' ? node.gpu_types.join('+') : '',
-          `allocated ${alloc}`, used].filter(Boolean).join(' · '),
+      // GPUs: one light (the freest GPU), the bar and text from their VRAM and utilization, not from the count taken
+      const gpus = key === 'gpus' ? gpuSummary(gpuList(node)) : null;
+      const shown = gpus ? gpus.text : used;
+      const item = resourceItem(`${id}:${key}`, gpus ? (node.gpus > 1 ? 'GPUs' : 'GPU') : label, gpus ? gpus.fraction : f[key],
+        [`${fmt(nodeHeld(node, key))}/${node[key] != null ? fmt(node[key]) : '?'}${unit}`, gpus ? node.gpu_types.join('+') : '',
+          gpus ? shown : '', `allocated ${alloc}`, gpus ? '' : used].filter(Boolean).join(' · '),
         `${label}: ${fmt(nodeHeld(node, key))} of ${node[key] != null ? fmt(node[key]) : '?'}${unit} taken; ${alloc} allocated by Slurm` +
-        `${used ? `, ${used}` : ''}.\n` + (key === 'cpus' ? 'CPUs are hardware threads, as Slurm counts them.\n' : '') +
-        'Expand for the jobs that hold it; yours show used/reserved.\n' + LIGHT_RULE,
-        lightIcon(node.available ? light(f[key])[1] : 'grey', 'small'));
+        `${shown ? `, ${shown}` : ''}.\n` + (key === 'cpus' ? 'CPUs are hardware threads, as Slurm counts them.\n' : '') +
+        'Expand for the jobs that hold it; yours show used/reserved.\n' +
+        (gpus ? `${GPU_RULE} With several GPUs the light is that of the freest.` : LIGHT_RULE),
+        lightIcon(!node.available ? 'grey' : gpus ? GPU_LIGHTS[gpus.state][1] : light(f[key])[1], 'small'));
       if (holders.length || other || (node.used && !node.res)) item.collapsibleState = vscode.TreeItemCollapsibleState.Collapsed;
       item.owner = node;
       item.resource = key;
       items.push(item);
     }
-    for (const gpu of res.gpus || []) {
-      const item = resourceItem(`${id}:gpu${gpu.index}`, `GPU ${gpu.index}`, gpu.util / 100,
-        `${Math.round(gpu.util)}% · VRAM ${bytes(gpu.vram)} / ${bytes(gpu.vram_total)}`,
-        `${gpu.name}\nThe light shows the larger of utilization and VRAM in use.`, lightIcon(light(gpuFraction(gpu))[1], 'small'));
-      item.collapsibleState = vscode.TreeItemCollapsibleState.Collapsed;
+    for (const [i, gpu] of (gpuList(node).length > 1 ? gpuList(node) : []).entries()) {
+      // the bar: the larger of utilization and VRAM in use, where measured
+      const fraction = gpu.measured || gpu.state === 'free' ? gpuUse(gpu) : null;
+      const label = gpu.index != null ? `GPU ${gpu.index}` : 'GPU';
+      const item = resourceItem(`${id}:gpu-entry${i}`, label, fraction, gpuDescription(gpu),
+        `${label}${gpu.model ? ` (${gpu.model})` : ''}: ${gpuDescription(gpu)}\n${GPU_RULE}` +
+        (gpu.index == null && gpu.state !== 'free' ? '\nSlurm does not say which index a job holds.' : ''),
+        lightIcon(node.available ? GPU_LIGHTS[gpu.state][1] : 'grey', 'small'));
+      if (node.res && gpu.index != null && gpu.measured && gpu.state !== 'free') {  // the jobs on it, from jobrun res
+        item.collapsibleState = vscode.TreeItemCollapsibleState.Collapsed;
+        item.resource = `gpu${gpu.index}`;
+      }
       item.owner = node;
-      item.resource = `gpu${gpu.index}`;
       items.push(item);
     }
     if ((node.pending || []).length) {

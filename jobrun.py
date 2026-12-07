@@ -1216,6 +1216,136 @@ def _gpu_count(gres: str) -> int:
     return sum(int(n) for n in re.findall(r"(?:^|,)gpu(?::[^:,(]+)?:(\d+)", gres or ""))
 
 
+# Each GPU of a node has a state: "free" (no job and no process holds it), "light" (held, and both its utilization
+# and its VRAM in use are below GPU_BUSY) or "busy" (either reaches GPU_BUSY, or its use cannot be measured, as for
+# other users' Slurm jobs).
+GPU_BUSY = 0.5
+# A gpumem gres states the VRAM of one GPU on most clusters; a value above this one is the sum over the node's GPUs
+# of that type.
+GPUMEM_PER_NODE_ABOVE = 128 * 1024 ** 3
+
+
+def gpu_state(util: float | None, vram: float | None, vram_total: float | None) -> str:
+    """The state of a held GPU from the parts of its use that are known: "light" or "busy"."""
+    fractions = [f for f in (None if util is None else util / 100,
+                             vram / vram_total if vram is not None and vram_total else None) if f is not None]
+    return "light" if fractions and max(fractions) < GPU_BUSY else "busy"
+
+
+def _index_list(spec: str) -> list[int]:
+    """Slurm index lists like "0-1,4" -> [0, 1, 4]; "N/A" -> []."""
+    indices = []
+    for part in spec.split(","):
+        start, _, end = part.partition("-")
+        if start.isdigit() and (not end or end.isdigit()):
+            indices.extend(range(int(start), int(end or start) + 1))
+    return indices
+
+
+def _gpu_slots(gres: str, gres_used: str) -> list[dict]:
+    """Every GPU of a node from sinfo's Gres and GresUsed: index, model, VRAM (from a gpumem gres) and whether Slurm
+    allocated it. The GPU types take consecutive indices in the order Gres lists them; GresUsed names the allocated
+    indices (IDX) node-wide."""
+    vram = {}
+    for model, value in re.findall(r"(?:^|,)gpumem:([^:,(]+):(?:no_consume:)?([\d.]+[KMGTP]?)", gres or ""):
+        vram[model] = _size(value, "M")
+    allocated = set()
+    for spec in re.findall(r"(?:^|,)gpu(?::[^:,(]+)?:\d+\(IDX:([^)]*)\)", gres_used or ""):
+        allocated.update(_index_list(spec))
+    slots = []
+    for model, count in re.findall(r"(?:^|,)gpu(?::([^:,(]+))?:(\d+)", gres or ""):
+        per_gpu = vram.get(model)
+        if per_gpu and per_gpu > GPUMEM_PER_NODE_ABOVE and int(count) > 1:
+            per_gpu /= int(count)
+        for _ in range(int(count)):
+            index = len(slots)
+            slots.append({"index": index, "model": model or None, "vram_total": per_gpu, "allocated": index in allocated})
+    return slots
+
+
+def node_gpus(node: dict, measured: list[dict] | None = None) -> list[dict]:
+    """One entry per GPU of a cluster node: state (see GPU_BUSY), index where known, model, utilization (%) and VRAM
+    where measured, and who holds it. measured: this machine's GPUs from NVML, which also see other users' processes.
+
+    Slurm does not say which job holds which index, so on other nodes each GPU a running job holds becomes an entry
+    without index, measured only for your own jobs (sstat: their utilization and their VRAM per GPU); the free
+    indices follow."""
+    slots = node.get("gpu_slots") or [{"index": i, "model": None, "vram_total": None, "allocated": False}
+                                      for i in range(int(node.get("gpus") or 0))]
+    entry = lambda slot, **extra: {"index": slot["index"], "model": slot["model"], "state": "free", "util": None,
+                                   "vram": None, "vram_total": slot["vram_total"], "users": [], "slurm_id": None,
+                                   "mine": False, "measured": False, **extra}
+    if measured is not None:
+        gpus = []
+        by_index = {g["index"]: g for g in measured}
+        for slot in slots or [{"index": g["index"], "model": None, "vram_total": None, "allocated": False}
+                              for g in measured]:
+            gpu = by_index.get(slot["index"])
+            if gpu is None:
+                gpus.append(entry(slot, state="busy" if slot["allocated"] else "free"))
+                continue
+            held = slot["allocated"] or bool(gpu["users"])
+            gpus.append(entry(slot, model=slot["model"] or gpu["name"], util=gpu["util"], vram=gpu["vram"],
+                              vram_total=gpu["vram_total"], users=gpu["users"], mine=gpu["mine"], measured=True,
+                              state=gpu_state(gpu["util"], gpu["vram"], gpu["vram_total"]) if held else "free"))
+        return gpus
+    allocated = [s for s in slots if s["allocated"]]
+    count = max(len(allocated), int(node.get("gpus_alloc") or 0))
+    models = {s["model"]: s["vram_total"] for s in slots}
+    gpus = []
+    for job in node.get("jobs") or []:
+        for _ in range(int(round(job.get("gpus") or 0))):
+            if len(gpus) >= count:
+                break
+            model = job.get("gpu_model") if job.get("gpu_model") in models else (allocated or slots or [{}])[0].get("model")
+            usage = job.get("gpu_usage") if job.get("mine") else None
+            util = min(100.0, usage["util"]) if usage and usage.get("util") is not None else None
+            vram = usage["vram"] / job["gpus"] if usage and usage.get("vram") is not None else None
+            vram_total = models.get(model)
+            gpus.append({"index": None, "model": model, "state": gpu_state(util, vram, vram_total) if usage else "busy",
+                         "util": util, "vram": vram, "vram_total": vram_total, "users": [job["user"]],
+                         "slurm_id": job["slurm_id"], "mine": bool(job.get("mine")), "measured": bool(usage)})
+    for slot in allocated[len(gpus):count] if len(allocated) >= count else []:  # held by jobs squeue did not list
+        gpus.append(entry(slot, index=None, state="busy"))
+    while len(gpus) < count:
+        gpus.append(entry({"index": None, "model": None, "vram_total": None}, state="busy"))
+    free = [s for s in slots if not s["allocated"]]
+    if not allocated and count:  # no index list: the first GPUs count as the allocated ones
+        free = slots[count:]
+    return gpus + [entry(slot) for slot in free]
+
+
+GPU_LIGHT = {"free": "🟢", "light": "🟠", "busy": "🔴"}
+
+
+def gpu_summary(gpus: list[dict]) -> tuple[str, str]:
+    """One light for a node's GPUs, that of its freest GPU, and the use of its measured GPUs as text: VRAM in use of
+    their total and mean utilization."""
+    order = ["free", "light", "busy"]
+    state = min((g["state"] for g in gpus), key=order.index, default="free")
+    measured = [g for g in gpus if g.get("measured") and g["state"] != "free"]
+    parts = []
+    if measured:
+        totals = [g["vram_total"] for g in measured if g.get("vram_total")]
+        parts.append(fmt_vram(sum(g["vram"] or 0 for g in measured), sum(totals) if len(totals) == len(measured) else None))
+        utils = [g["util"] for g in measured if g.get("util") is not None]
+        if utils:
+            parts.append(f"UTL {sum(utils) / len(utils):.0f}%")
+    return GPU_LIGHT[state], "  ".join(parts)
+
+
+def fmt_vram(used: float | None, total: float | None) -> str:
+    """VRAM 4.7/48G: in use of the total, both in the total's unit."""
+    if used is None:
+        return ""
+    if not total:
+        return f"VRAM {fmt_bytes(used)}"
+    unit, scale = next((u, s) for u, s in (("T", 1024 ** 4), ("G", 1024 ** 3), ("M", 1024 ** 2), ("K", 1024))
+                       if total >= s or u == "K")
+    value = used / scale
+    return f"VRAM {value:.1f}/{total / scale:.0f}{unit}" if value < 10 else f"VRAM {value:.0f}/{total / scale:.0f}{unit}"
+
+
 class Nvml:
     """The few NVML calls needed, through ctypes (no pynvml). Raises OSError when there is no NVIDIA driver."""
 
@@ -1324,24 +1454,6 @@ def cgroup_limits(pid: int) -> dict:
             pass
         path = path.rsplit("/", 1)[0]
     return limits
-
-
-def holds_gpu(pids: list[int]) -> bool:
-    """Whether any of the processes has an NVIDIA device open (every CUDA process does). Lets `res` skip NVML, which
-    wakes an idle GPU's driver (~2 s) when nothing uses it."""
-    for pid in pids:
-        try:
-            fds = os.scandir(f"/proc/{pid}/fd")
-        except OSError:
-            continue
-        with fds:
-            for fd in fds:
-                try:
-                    if os.readlink(fd.path).startswith("/dev/nvidia"):
-                        return True
-                except OSError:
-                    pass
-    return False
 
 
 def _local_gpu_count() -> int:
@@ -1469,8 +1581,8 @@ def resources(rows: list[dict]) -> dict:
         jobs_usage[r["id"]] = {"cpu": cpu, "mem": rss, "gpu_util": None, "vram": None}
         owner.update({pid: r["id"] for pid in pids})
         limits[r["id"]] = cgroup_limits(r["pid"])
-    # NVML only while one of our jobs holds the GPU: querying an idle GPU wakes its driver
-    gpu_queried = holds_gpu(list(owner))
+    # NVML only while one of this user's processes holds a GPU: querying an idle GPU wakes its driver
+    gpu_queried = bool(_gpus_held())
     gpus = []
     if gpu_queried:
         try:
@@ -1665,6 +1777,41 @@ def _gpus_held() -> set[int]:
     return held
 
 
+def _measure_gpus(now: float) -> list[dict] | None:
+    """This machine's GPUs from NVML: utilization (mean of the last GPU_SAMPLE_S), VRAM, and the users of the processes
+    on each. Only called while one of this user's processes holds a GPU, so NVML never wakes an idle GPU's driver."""
+    try:
+        nvml = Nvml()
+    except OSError:
+        return None
+    try:
+        gpus = nvml.devices(int((now - GPU_SAMPLE_S) * 1e6))
+    finally:
+        nvml.close()
+    uid = os.getuid()
+    for gpu in gpus:
+        owners = {}
+        for pid in gpu.pop("processes"):
+            try:
+                owners[pid] = os.stat(f"/proc/{pid}").st_uid
+            except OSError:
+                pass
+        gpu["users"] = sorted({_user_name(u) for u in owners.values()})
+        gpu["mine"] = uid in owners.values()
+    return gpus
+
+
+def _user_name(uid: int) -> str:
+    try:
+        import pwd
+        return pwd.getpwuid(uid).pw_name
+    except (ImportError, KeyError):
+        return str(uid)
+
+
+GPU_SAMPLE_S = 10  # the utilization a cluster view shows is the mean over this many seconds
+
+
 def _local_usage() -> dict:
     """What this machine uses now: CPU cores (mean since the previous call, at least RES_FIRST_S), RAM, GPUs held."""
     path = HOME / "hosts" / f"{HOST}.cluster.json"
@@ -1681,9 +1828,11 @@ def _local_usage() -> dict:
         prev_busy, prev_total = previous["cpu"]
     cpus = os.cpu_count() or 1
     memory = _meminfo()
+    held = _gpus_held()
     result = {"cpus": (busy - prev_busy) / max(total - prev_total, 1) * cpus,
-              "mem": memory.get("MemTotal", 0) - memory.get("MemAvailable", 0), "gpus": len(_gpus_held()),
-              "cpus_total": cpus, "mem_total": memory.get("MemTotal"), "gpu_count": _local_gpu_count()}
+              "mem": memory.get("MemTotal", 0) - memory.get("MemAvailable", 0), "gpus": len(held),
+              "cpus_total": cpus, "mem_total": memory.get("MemTotal"), "gpu_count": _local_gpu_count(),
+              "gpu_measured": _measure_gpus(now) if held else None}
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         write_json(path, {"time": now, "cpu": [busy, total], "result": result})
@@ -1748,7 +1897,7 @@ def _cluster_slurm() -> dict:
             "mem": _size(memory, "M"), "mem_alloc": _size(alloc_mem, "M"), "mem_free": _size(free_mem, "M"),
             "gpus": _gpu_count(gres), "gpus_alloc": _gpu_count(gres_used),
             "gpu_types": sorted(set(re.findall(r"(?:^|,)gpu:([^:,(]+):\d+", gres))),
-            "jobs": [], "pending": [],
+            "gpu_slots": _gpu_slots(gres, gres_used), "jobs": [], "pending": [],
         }
     queue = []  # every job's partition, account and state: evidence of which partition admits which account
     for line in (jobs_text or "").splitlines():
@@ -1769,6 +1918,7 @@ def _cluster_slurm() -> dict:
                "nodes": len(hosts), "cpus": int(alloc.get("cpu", 0)) / len(hosts),
                "mem": (_size(alloc.get("mem"), "M") or 0) / len(hosts),
                "gpus": int(alloc.get("gres/gpu", 0)) / len(hosts),
+               "gpu_model": next((key[len("gres/gpu:"):] for key in alloc if key.startswith("gres/gpu:")), None),
                "time_limit": limit, "time_limit_s": _slurm_limit(limit),
                "started": None if pending else _slurm_time(start),
                "ends": None if pending else _slurm_time(end),
@@ -1777,6 +1927,13 @@ def _cluster_slurm() -> dict:
         for host in hosts:
             if host in nodes:
                 nodes[host]["pending" if pending else "jobs"].append(job)
+    # your own running GPU jobs: their GPU utilization and VRAM, which Slurm reports to their owner only
+    user = getpass.getuser()
+    mine = {job["slurm_id"]: job for node in nodes.values() for job in node["jobs"]
+            if job["user"] == user and job["gpus"] and job["state"] == "RUNNING"}
+    for slurm_id, usage in _sstat(sorted(mine)).items():
+        if slurm_id in mine and (usage.get("gpu_util") is not None or usage.get("vram")):
+            mine[slurm_id]["gpu_usage"] = {"util": usage.get("gpu_util"), "vram": usage.get("vram")}
     result = {"partitions": list(partitions.values()), "nodes": list(nodes.values()), "queue": queue}
     if warning:
         result["warning"] = f"{warning}; the jobs on the nodes are not shown"
@@ -1990,6 +2147,11 @@ def cluster() -> dict:
         nodes = [here] + nodes
     here["local"] = True
     here["used"] = {key: usage[key] for key in ("cpus", "mem", "gpus")}
+    for node in nodes:
+        node["gpu_list"] = node_gpus(node, usage.get("gpu_measured") if node is here else None)
+    if usage.get("gpu_measured") is None:  # NVML not asked: other users' processes on this machine are not seen
+        for gpu in here["gpu_list"]:
+            gpu["unseen"] = gpu["state"] == "free"
     # which partitions take your jobs; a node is usable if one of its partitions is
     access = partition_access(slurm["partitions"], slurm.get("queue") or []) if slurm["partitions"] else {"how": None}
     rules = access.get("partitions") or {}
@@ -2931,7 +3093,7 @@ def cmd_res(args) -> int:
             print(f"  GPU{gpu['index']}   {gpu['util']:5.0f}%   vram {fmt_bytes(gpu['vram'])} / {fmt_bytes(gpu['vram_total'])}"
                   f"   {gpu['name']}")
         if node.get("gpu_count"):
-            why = "" if node.get("gpus") else (" (not measured: no job holds a GPU)" if node.get("local")
+            why = "" if node.get("gpus") else (" (not measured: none of your processes holds a GPU)" if node.get("local")
                                                 else " (utilization not available)")
             print(f"  GPUs   taken {(node.get('held') or reserved)['gpus']:g} / {node['gpu_count']}{why}")
         for job in node["jobs"]:
@@ -3005,9 +3167,12 @@ def cmd_cluster(args) -> int:
                       else f"  -A {' / '.join(node['accounts'])}" if node.get("accounts") else "")
             print(f"  {node['name'] + (' *' if node.get('local') else ''):<16} {node['state']:<12} "
                   f"CPU {pair(node, 'cpus', lambda v: f'{v:.0f}'):>8}  RAM {pair(node, 'mem', fmt_bytes):>12}  "
-                  f"{gpus:<18} {jobs} job{'' if jobs == 1 else 's'}{access}")
+                  f"{gpus:<18} {jobs} job{'' if jobs == 1 else 's'}{access}"
+                  f"{'  ' + '  '.join(filter(None, gpu_summary(node['gpu_list']))) if node.get('gpu_list') else ''}")
             if not args.jobs:
                 continue
+            for gpu in node.get("gpu_list") or []:
+                print(f"      {fmt_gpu(gpu)}")
             for job in sorted(node["jobs"], key=lambda j: j["ends"] or float("inf")):
                 ends = f"ends {fmt_clock(job['ends'])}" if job.get("ends") else ""
                 print(f"      {job['slurm_id']:<10} {job['user']:<12} {job['name'][:28]:<28} {job['cpus']:>4g} CPU "
@@ -3017,6 +3182,20 @@ def cmd_cluster(args) -> int:
                 print(f"      {job['slurm_id']:<10} {job['user']:<12} {job['name'][:28]:<28} {job['cpus']:>4g} CPU "
                       f"{fmt_bytes(job['mem']):>5}  {job['gpus']:g} GPU  queued, {start}")
     return 0
+
+
+def fmt_gpu(gpu: dict) -> str:
+    """One GPU of `jobrun cluster -j`: light, index, model, holder, VRAM and utilization where measured."""
+    parts = [f"{GPU_LIGHT[gpu['state']]} GPU{'' if gpu['index'] is None else ' ' + str(gpu['index'])}", gpu.get("model") or ""]
+    if gpu["state"] == "free":
+        parts.append("free" + (" (other users' processes not seen)" if gpu.get("unseen") else ""))
+    else:
+        holder = ", ".join(gpu.get("users") or []) + (f" (job {gpu['slurm_id']})" if gpu.get("slurm_id") else "")
+        parts.append(holder.strip() or "held")
+    if gpu.get("measured") and gpu["state"] != "free":
+        parts += [fmt_vram(gpu.get("vram"), gpu.get("vram_total")),
+                  f"UTL {gpu['util']:.0f}%" if gpu.get("util") is not None else ""]
+    return "  ".join(p for p in parts if p)
 
 
 def cmd_show(args) -> int:

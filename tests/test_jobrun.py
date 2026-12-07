@@ -774,8 +774,9 @@ def test_budget_flags_are_stored_and_editable(jobrun):
     assert node["reserved"]["cpus"] >= 4
 
 
-def test_gpu_is_not_queried_without_a_job_holding_it(jobrun):
-    assert not jobrun_module.holds_gpu([os.getpid()])
+def test_gpu_is_not_queried_without_a_process_holding_it(jobrun):
+    if jobrun_module._gpus_held():
+        pytest.skip("a process of this user holds a GPU")
     jobrun("run", "--name", "cpu only", "--", "sleep 300")
     wait_for(jobrun, "cpu only", "running")
     node = next(n for n in json.loads(jobrun("res", "--json").stdout)["nodes"] if n["local"])
@@ -1218,6 +1219,53 @@ def test_cluster_lists_nodes_partitions_and_their_jobs(tmp_path, monkeypatch):
     # a second reader within CLUSTER_TTL_S gets the shared answer without asking Slurm again
     fake_slurm(monkeypatch, {"sinfo": "", "squeue": ""})
     assert {n["name"] for n in jobrun_module.cluster()["nodes"]} == {"gpu1", "gpu2", "ws"}
+
+
+def test_gpu_state_is_busy_from_half_of_utilization_or_vram():
+    state = jobrun_module.gpu_state
+    assert state(49, 10, 100) == "light" and state(20, None, None) == "light"  # what is known decides
+    assert state(50, 0, 100) == "busy" and state(10, 60, 100) == "busy"
+    assert state(None, None, None) == "busy"  # held, use unknown
+
+
+def test_gpu_slots_from_gres_with_several_models():
+    slots = jobrun_module._gpu_slots(
+        "gpu:rtx_8000:2(S:0),gpu:h100:2(S:0-1),gpumem:rtx_8000:no_consume:48G,gpumem:h100:no_consume:163118M",
+        "gpu:rtx_8000:1(IDX:1),gpu:h100:0(IDX:N/A),gpumem:rtx_8000:0")
+    assert [(s["index"], s["model"], s["allocated"]) for s in slots] == [
+        (0, "rtx_8000", False), (1, "rtx_8000", True), (2, "h100", False), (3, "h100", False)]
+    assert slots[0]["vram_total"] == 48 * 2 ** 30
+    assert slots[2]["vram_total"] == 163118 * 2 ** 20 / 2  # a gpumem above 128G covers both GPUs of the type
+
+
+def test_cluster_shows_each_gpu_free_light_or_busy(tmp_path, monkeypatch):
+    monkeypatch.setattr(jobrun_module, "HOME", tmp_path)
+    monkeypatch.setattr(jobrun_module, "HOST", "ws")
+    monkeypatch.setattr(jobrun_module.getpass, "getuser", lambda: "me")
+    monkeypatch.setattr(jobrun_module, "_local_usage", lambda: {
+        "cpus": 0.0, "mem": 0, "gpus": 1, "cpus_total": 16, "mem_total": 2 ** 36, "gpu_count": 2,
+        "gpu_measured": [{"index": 0, "name": "RTX A6000", "util": 99.0, "vram": 2 ** 30, "vram_total": 48 * 2 ** 30,
+                          "users": ["me"], "mine": True},
+                         {"index": 1, "name": "RTX A6000", "util": 0.0, "vram": 0, "vram_total": 48 * 2 ** 30,
+                          "users": [], "mine": False}]})
+    sinfo = "g|main*|mixed|8/24/0/32|1.0|128000|65536|60000|gpu:a100:4(S:0),gpumem:a100:no_consume:80G|" \
+            "gpu:a100:3(IDX:0-2),gpumem:a100:0|14-00:00:00"
+    squeue = "\n".join([
+        "21|alice|main|RUNNING|1:00:00|2026-11-26T10:00:00|2026-11-26T11:00:00|g|(null)|cpu=4,mem=8G,gres/gpu:a100=1,gres/gpu=1|None|lab|a",
+        "22|me|main|RUNNING|1:00:00|2026-11-26T10:00:00|2026-11-26T11:00:00|g|(null)|cpu=4,mem=8G,gres/gpu:a100=2,gres/gpu=2|None|lab|b"])
+    sstat = "22.batch|cpu=00:01:00,gres/gpumem=40G,gres/gpuutil=30,mem=1G|"
+    fake_slurm(monkeypatch, {"sinfo": sinfo, "squeue": squeue, "sstat": sstat})
+    nodes = {n["name"]: n for n in jobrun_module.cluster()["nodes"]}
+    g = nodes["g"]["gpu_list"]
+    # alice's GPU cannot be measured: busy; yours use 30% and 20G of 80G each: light; index 3 is free
+    assert [(x["state"], x["users"], x["index"]) for x in g] == [
+        ("busy", ["alice"], None), ("light", ["me"], None), ("light", ["me"], None), ("free", [], 3)]
+    assert g[1]["vram"] == 20 * 2 ** 30 and g[1]["vram_total"] == 80 * 2 ** 30 and g[1]["measured"]
+    # one light, that of the freest GPU; the use of your two measured GPUs (alice's cannot be measured)
+    assert jobrun_module.gpu_summary(g) == ("🟢", "VRAM 40/160G  UTL 30%")
+    assert jobrun_module.fmt_vram(4.66 * 2 ** 30, 48 * 2 ** 30) == "VRAM 4.7/48G"
+    ws = nodes["ws"]["gpu_list"]  # this machine, measured through NVML: by index, other users' processes included
+    assert [(x["index"], x["state"], x["measured"]) for x in ws] == [(0, "busy", True), (1, "free", True)]
 
 
 def test_cluster_adds_this_machine_when_it_is_no_slurm_node(tmp_path, monkeypatch):

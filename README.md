@@ -422,7 +422,7 @@ a sensible progress unit, declares the job's CPU budget, checks `jobrun res` bef
 | `track --pid PID` / `--slurm ID` | Adopt a running process or Slurm job; a process's log is detected from its stdout |
 | `ls [--all] [--json]` | List jobs (finished ones from the last 3 days unless `--all`) |
 | `res [--json]` | CPU, RAM, GPU, VRAM per node: used and reserved, per job |
-| `cluster [-j] [-p PART] [--json]` | All Slurm nodes and this machine: CPUs, RAM, GPUs allocated of total; `-j`: the jobs on each node |
+| `cluster [-j] [-p PART] [--json]` | All Slurm nodes and this machine: CPUs, RAM, GPUs allocated of total, with one GPU light and VRAM / UTL; `-j`: each GPU and the jobs on each node |
 | `show ID` · `log ID [-f]` | Details as JSON · tail the log |
 | `wait [--any] ID` / `--group G` | Block until all have ended; `--any`: until one ends, reports a `JOBRUN_EVENT` or stalls |
 | `stop ID` / `--group G` | SIGTERM to the whole process tree, then SIGKILL after 10 s; `scancel` for Slurm |
