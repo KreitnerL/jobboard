@@ -123,6 +123,21 @@
         "icon": "$(trash)"
       },
       {
+        "command": "jobboard.moveToFinished",
+        "title": "Move to Finished",
+        "icon": "$(archive)"
+      },
+      {
+        "command": "jobboard.moveGroupToFinished",
+        "title": "Move Finished Jobs to Finished",
+        "icon": "$(archive)"
+      },
+      {
+        "command": "jobboard.moveAllToFinished",
+        "title": "Move All Finished Jobs out of Running Groups",
+        "icon": "$(archive)"
+      },
+      {
         "command": "jobboard.refreshResources",
         "title": "Refresh Resources",
         "icon": "$(refresh)"
@@ -215,6 +230,11 @@
           "group": "navigation"
         },
         {
+          "command": "jobboard.moveAllToFinished",
+          "when": "view == jobboard.jobs && jobboard.canMoveFinished",
+          "group": "navigation@-1"
+        },
+        {
           "command": "jobboard.resourcesNodeDetails",
           "when": "view == jobboard.resources",
           "group": "navigation@0"
@@ -247,6 +267,21 @@
       ],
       "view/item/context": [
         {
+          "command": "jobboard.moveToFinished",
+          "when": "view == jobboard.jobs && viewItem =~ /^(job|pool)-finished-movable$/",
+          "group": "inline@0"
+        },
+        {
+          "command": "jobboard.moveToFinished",
+          "when": "view == jobboard.jobs && viewItem =~ /^(job|pool)-finished-movable$/",
+          "group": "3_manage@0"
+        },
+        {
+          "command": "jobboard.moveGroupToFinished",
+          "when": "view == jobboard.jobs && viewItem == group-active-movable",
+          "group": "3_manage@0"
+        },
+        {
           "command": "jobboard.copySbatch",
           "when": "view == jobboard.resources && viewItem =~ /^cluster-(node|group|job)$/",
           "group": "slurm@1"
@@ -268,7 +303,7 @@
         },
         {
           "command": "jobboard.remove",
-          "when": "view == jobboard.jobs && viewItem == job-finished",
+          "when": "view == jobboard.jobs && viewItem =~ /^job-finished/",
           "group": "inline@2"
         },
         {
@@ -298,27 +333,27 @@
         },
         {
           "command": "jobboard.remove",
-          "when": "view == jobboard.jobs && viewItem == job-finished",
+          "when": "view == jobboard.jobs && viewItem =~ /^job-finished/",
           "group": "3_manage@2"
         },
         {
           "command": "jobboard.stopGroup",
-          "when": "view == jobboard.jobs && viewItem == group-active",
+          "when": "view == jobboard.jobs && viewItem =~ /^group-active/",
           "group": "inline@2"
         },
         {
           "command": "jobboard.removeGroup",
-          "when": "view == jobboard.jobs && viewItem == group-finished",
+          "when": "view == jobboard.jobs && viewItem =~ /^group-(finished|part)$/",
           "group": "inline@2"
         },
         {
           "command": "jobboard.stopGroup",
-          "when": "view == jobboard.jobs && viewItem == group-active",
+          "when": "view == jobboard.jobs && viewItem =~ /^group-active/",
           "group": "3_manage@1"
         },
         {
           "command": "jobboard.removeGroup",
-          "when": "view == jobboard.jobs && viewItem == group-finished",
+          "when": "view == jobboard.jobs && viewItem =~ /^group-(finished|part)$/",
           "group": "3_manage@2"
         },
         {
@@ -328,7 +363,7 @@
         },
         {
           "command": "jobboard.remove",
-          "when": "view == jobboard.jobs && viewItem == pool-finished",
+          "when": "view == jobboard.jobs && viewItem =~ /^pool-finished/",
           "group": "inline@2"
         },
         {
@@ -338,7 +373,7 @@
         },
         {
           "command": "jobboard.remove",
-          "when": "view == jobboard.jobs && viewItem == pool-finished",
+          "when": "view == jobboard.jobs && viewItem =~ /^pool-finished/",
           "group": "3_manage@2"
         }
       ],
@@ -389,6 +424,14 @@
         },
         {
           "command": "jobboard.removeGroup",
+          "when": "false"
+        },
+        {
+          "command": "jobboard.moveToFinished",
+          "when": "false"
+        },
+        {
+          "command": "jobboard.moveGroupToFinished",
           "when": "false"
         }
       ]
