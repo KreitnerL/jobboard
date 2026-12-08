@@ -337,6 +337,75 @@ class TreeEvents {
   }
 }
 
+// ---------------------------------------------------------------- polling
+// A view refreshes N seconds (its interval setting) after its previous refresh ended. Refreshes therefore never
+// overlap or pile up, however short N is or however long a refresh takes: 0 means one after the other.
+// A tick that refreshed nothing (the view is hidden, or a refresh the user asked for is still running) checks again
+// after IDLE_RECHECK_S, so an interval of 0 does not spin while there is nothing to do.
+const IDLE_RECHECK_S = 1;
+
+function secondsText(s) {
+  if (s < 60) return `${+s.toFixed(1)} s`;
+  return s < 3600 ? `${+(s / 60).toFixed(1)} min` : duration(s);
+}
+
+class Poller {
+  // provider: refresh() resolving to whether it refreshed, busy; key: the interval setting
+  constructor(provider, key) {
+    Object.assign(this, { provider, key, timer: null, stopped: false });
+  }
+
+  interval() {
+    const value = Number(config().get(this.key));
+    return Number.isFinite(value) ? Math.max(0, value) : (config().inspect(this.key) || {}).defaultValue;
+  }
+
+  start(seconds = this.interval()) {
+    clearTimeout(this.timer);
+    if (!this.stopped) this.timer = setTimeout(() => this.tick(), seconds * 1000);
+  }
+
+  async tick() {
+    let refreshed = false;
+    try {
+      if (!this.provider.busy) refreshed = await this.provider.refresh();
+    } finally {
+      this.start(refreshed ? this.interval() : Math.max(IDLE_RECHECK_S, this.interval()));
+    }
+  }
+
+  dispose() {
+    this.stopped = true;
+    clearTimeout(this.timer);
+  }
+}
+
+// The clock button: common intervals, or one of your own.
+async function pickInterval(poller, title, choices) {
+  const current = poller.interval();
+  const inspected = config().inspect(poller.key) || {};
+  const values = [...new Set([...choices, current])].sort((a, b) => a - b);
+  const items = values.map(s => ({
+    label: `${secondsText(s)}`, value: s,
+    description: [s === current ? '(current)' : '', s === inspected.defaultValue ? 'default' : ''].filter(Boolean).join(' '),
+  }));
+  items.push({ label: 'Custom…', custom: true });
+  const picked = await vscode.window.showQuickPick(items, { title, placeHolder: 'Pause after each refresh before the next one starts' });
+  if (!picked) return;
+  let value = picked.value;
+  if (picked.custom) {
+    const text = await vscode.window.showInputBox({
+      title, prompt: 'Seconds from the end of one refresh to the start of the next', value: String(current),
+      validateInput: input => input.trim() !== '' && Number(input) >= 0 ? null : 'A number of seconds, 0 or more',
+    });
+    if (text == null) return;
+    value = Number(text);
+  }
+  // where the setting is set: a workspace value would hide a user value
+  const target = inspected.workspaceValue !== undefined ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global;
+  await config().update(poller.key, value, target);
+}
+
 // ---------------------------------------------------------------- jobs view
 // Finished jobs of a running group stay in the group's row under Running until the whole group ends. "Move to
 // Finished" puts them in a row of their own under Finished (the group's finished part); both parts are one row again
@@ -390,7 +459,7 @@ class JobsProvider {
     if (this.busy) {
       this.again = this.again || { force: false };
       this.again.force = this.again.force || force;
-      return;
+      return false;
     }
     this.busy = true;
     try {
@@ -417,8 +486,9 @@ class JobsProvider {
     if (this.again) {
       const again = this.again;
       this.again = null;
-      return this.refresh(again.force);
+      await this.refresh(again.force);
     }
+    return true;
   }
 
   movedIds() {
@@ -1373,7 +1443,7 @@ class ResourcesProvider {
   }
 
   async refresh(force = false) {
-    if (this.busy || !(force || this.visible())) return;
+    if (this.busy || !(force || this.visible())) return false;
     this.busy = true;
     try {
       const [cluster, res] = await Promise.allSettled([jobrun(['cluster', '--json']), jobrun(['res', '--json'])]);
@@ -1399,6 +1469,7 @@ class ResourcesProvider {
     }
     this.describe();
     this.events.fire();
+    return true;
   }
 
   // The cluster's nodes, each with jobrun's measurement of it (`res`); a host that runs your jobs but that Slurm
@@ -2004,12 +2075,11 @@ function activate(context) {
   resources.view = resourceView;
   resources.describe();
 
-  let timer, resourceTimer;
+  const poller = new Poller(provider, 'refreshSeconds');
+  const resourcePoller = new Poller(resources, 'resourceSeconds');
   const schedule = () => {
-    clearInterval(timer);
-    clearInterval(resourceTimer);
-    timer = setInterval(() => provider.refresh(), Math.max(2, config().get('refreshSeconds')) * 1000);
-    resourceTimer = setInterval(() => resources.refresh(), Math.max(5, config().get('resourceSeconds')) * 1000);
+    poller.start();
+    resourcePoller.start();
   };
   schedule();
   syncSharedSettings().finally(() => provider.refresh());
@@ -2018,7 +2088,7 @@ function activate(context) {
 
   context.subscriptions.push(
     view, resourceView, provider.statusBar,
-    { dispose: () => { clearInterval(timer); clearInterval(resourceTimer); } },
+    poller, resourcePoller,
     resourceView.onDidChangeVisibility(event => { if (event.visible) resources.refresh(true); }),
     vscode.commands.registerCommand('jobboard.refreshResources', () => resources.refresh(true)),
     vscode.commands.registerCommand('jobboard.showAllNodes', () => resources.setScope('all')),
@@ -2047,6 +2117,9 @@ function activate(context) {
       if (state.focused) resources.refresh();
     }),
     vscode.commands.registerCommand('jobboard.refresh', () => provider.refresh(true)),
+    vscode.commands.registerCommand('jobboard.refreshInterval', () => pickInterval(poller, 'Refresh the job list', [2, 5, 10, 30, 60, 300])),
+    vscode.commands.registerCommand('jobboard.resourcesRefreshInterval',
+      () => pickInterval(resourcePoller, 'Refresh the Resources view', [5, 10, 15, 30, 60, 300])),
     vscode.commands.registerCommand('jobboard.moveToFinished', item => item && item.job && provider.moveToFinished([item.job.id])),
     vscode.commands.registerCommand('jobboard.moveGroupToFinished', item => item && item.group &&
       provider.moveToFinished(provider.movable().filter(job => job.group === item.group.name).map(job => job.id))),

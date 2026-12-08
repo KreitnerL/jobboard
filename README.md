@@ -378,7 +378,7 @@ The **VS Code settings** (in the Settings editor, search for `@ext:kreitner.jobb
 | `groupBy` | status | `status` (Running / Finished), `host` (one section per machine or Slurm node) or `none` |
 | `statusBar` | running | Count `running` or `active` (also waiting) jobs, or `hidden` |
 | `diskWarnGB` | 5 | Warn when the disk with the registry or a running job's log has less free space |
-| `refreshSeconds` · `resourceSeconds` | 10 · 15 | How often the job list and the Resources view refresh |
+| `refreshSeconds` · `resourceSeconds` | 10 · 15 | Seconds from the end of one refresh of the job list or the Resources view to the start of the next (also with the clock button in each view's title bar). Refreshes never overlap; 0 runs them one after the other |
 | `resourcesNodeDetails` | resources | Expanding a node in the Resources view shows `resources` (CPU, RAM, GPU rows with the jobs below) or `jobs` (the jobs directly; the node's row shows the resources) |
 | `resourcesGroupBy` | sharedPartitions | How the Resources view groups nodes: `sharedPartitions`, `partitions`, `gpuType` or `none` |
 | `resourcesIcon` | worst | What a node's light shows: `worst`, `best`, `gpu`, `cpu` or `ram` |

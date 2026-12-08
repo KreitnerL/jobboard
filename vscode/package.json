@@ -138,6 +138,16 @@
         "icon": "$(archive)"
       },
       {
+        "command": "jobboard.refreshInterval",
+        "title": "Refresh Interval…",
+        "icon": "$(watch)"
+      },
+      {
+        "command": "jobboard.resourcesRefreshInterval",
+        "title": "Refresh Interval…",
+        "icon": "$(watch)"
+      },
+      {
         "command": "jobboard.refreshResources",
         "title": "Refresh Resources",
         "icon": "$(refresh)"
@@ -233,6 +243,16 @@
           "command": "jobboard.moveAllToFinished",
           "when": "view == jobboard.jobs && jobboard.canMoveFinished",
           "group": "navigation@-1"
+        },
+        {
+          "command": "jobboard.refreshInterval",
+          "when": "view == jobboard.jobs",
+          "group": "navigation@-2"
+        },
+        {
+          "command": "jobboard.resourcesRefreshInterval",
+          "when": "view == jobboard.resources",
+          "group": "navigation@3"
         },
         {
           "command": "jobboard.resourcesNodeDetails",
@@ -630,8 +650,8 @@
         "jobboard.refreshSeconds": {
           "type": "number",
           "default": 10,
-          "minimum": 2,
-          "description": "Refresh the job list every N seconds while it is visible.",
+          "minimum": 0,
+          "markdownDescription": "Seconds from the end of one refresh of the job list to the start of the next (also with the clock button in the view's title bar). Refreshes never overlap; 0 runs them one after the other.",
           "order": 20
         },
         "jobboard.notifyOnFinish": {
@@ -651,9 +671,9 @@
         "jobboard.resourceSeconds": {
           "type": "number",
           "default": 15,
-          "minimum": 5,
+          "minimum": 0,
           "order": 20,
-          "markdownDescription": "Refresh the Resources view every N seconds while it is visible: jobrun measures CPU, RAM, GPU and VRAM (means over this interval) and asks Slurm for its nodes and jobs (`sinfo`, `squeue`; all Job Board windows that share the registry share one answer for 10 s)."
+          "markdownDescription": "Refresh the Resources view every N seconds while it is visible: jobrun measures CPU, RAM, GPU and VRAM (means over this interval) and asks Slurm for its nodes and jobs (`sinfo`, `squeue`; all Job Board windows that share the registry share one answer for 10 s). N counts from the end of one refresh to the start of the next, so refreshes never overlap; 0 runs them one after the other. Also with the clock button in the view's title bar."
         },
         "jobboard.resourcesNodeDetails": {
           "type": "string",
