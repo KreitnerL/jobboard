@@ -298,7 +298,7 @@
         },
         {
           "command": "jobboard.moveGroupToFinished",
-          "when": "view == jobboard.jobs && viewItem == group-active-movable",
+          "when": "view == jobboard.jobs && viewItem =~ /^(group|pool)-active-movable$/",
           "group": "3_manage@0"
         },
         {
@@ -378,7 +378,7 @@
         },
         {
           "command": "jobboard.stop",
-          "when": "view == jobboard.jobs && viewItem == pool-active",
+          "when": "view == jobboard.jobs && viewItem =~ /^pool-active/",
           "group": "inline@2"
         },
         {
@@ -388,7 +388,7 @@
         },
         {
           "command": "jobboard.stop",
-          "when": "view == jobboard.jobs && viewItem == pool-active",
+          "when": "view == jobboard.jobs && viewItem =~ /^pool-active/",
           "group": "3_manage@1"
         },
         {

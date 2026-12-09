@@ -407,25 +407,31 @@ async function pickInterval(poller, title, choices) {
 }
 
 // ---------------------------------------------------------------- jobs view
-// Finished jobs of a running group stay in the group's row under Running until the whole group ends. "Move to
-// Finished" puts them in a row of their own under Finished (the group's finished part); both parts are one row again
-// once the group has ended. Which jobs were moved is kept in VS Code's global state, per job id.
-const MOVED_KEY = 'movedToFinished';
+// Finished jobs of a running group, and finished workers of a running pool, stay in its row under Running until the
+// whole group or pool ends. "Move to Finished" puts them in a row of their own under Finished (the finished part);
+// both are one row again once the group or pool has ended. Which jobs were moved is kept per job id in this window
+// (it takes effect at once) and in VS Code's global state, which all windows share. The key is new to this format:
+// windows that still run an earlier version keep theirs and cannot undo moves made here.
+const MOVED_KEY = 'movedJobs';
 
-// The finished part of a running group: its moved jobs, with the most severe outcome among them, as jobrun's
-// group_rows decides a finished group's status.
-function finishedPart(group, members, prefix) {
+// What can be moved now (JobsProvider.updateMovable): job ids, and the rows that hold them (`group:NAME`, `pool:ID`).
+const movableNow = { jobs: new Set(), owners: new Set() };
+
+// The finished part of a running group or pool: its moved jobs, with the most severe outcome among them, as jobrun's
+// group_rows decides a finished group's status. key: `group:NAME` or `pool:ID`; of: how many jobs it has in all.
+function finishedPart(owner, key, members, prefix, of) {
   const counts = {};
   for (const job of members) counts[job.status] = (counts[job.status] || 0) + 1;
   const status = ['error', 'lost', 'stopped', 'cancelled', 'ended'].find(s => counts[s]) || 'done';
   const started = Math.min(...members.map(job => job.started || Infinity));
-  return { name: group.name, part: 'finished', status, members, prefix, counts, of: group.jobs, started,
+  return { name: owner.name, key, part: 'finished', status, members, prefix, counts, of, started,
     ended: Math.max(...members.map(job => job.ended || job.started || 0)) };
 }
 
 class JobsProvider {
   constructor(state) {
-    this.state = state;  // VS Code's global state: the moved jobs
+    this.state = state;  // VS Code's global state: the moved jobs of all windows
+    this.moved = new Set(state.get(MOVED_KEY) || []);  // and of this window, also before the state has saved them
     this.emitter = new vscode.EventEmitter();
     this.events = new TreeEvents(this.emitter);
     this.onDidChangeTreeData = this.emitter.event;
@@ -492,7 +498,7 @@ class JobsProvider {
   }
 
   movedIds() {
-    return new Set(this.state.get(MOVED_KEY) || []);
+    return new Set([...this.moved, ...(this.state.get(MOVED_KEY) || [])]);
   }
 
   // Names of the groups that still run.
@@ -500,39 +506,58 @@ class JobsProvider {
     return new Set(this.groups.filter(g => ACTIVE.has(g.status)).map(g => g.name));
   }
 
-  // Finished jobs that can be moved: shown in a running group's row (not a pool's worker, not moved yet).
-  movable() {
-    const moved = this.movedIds();
-    const running = this.activeGroups();
-    const pools = new Set(this.jobs.filter(job => job.kind === 'pool').map(job => job.id));
-    return this.jobs.filter(job => running.has(job.group) && !ACTIVE.has(job.status) && !pools.has(job.pool) && !moved.has(job.id));
+  // The row a job is listed in while its group or pool runs: `pool:ID` for a pool's worker or monitor, `group:NAME`
+  // for a group's job; null if that group or pool has ended (or it has none).
+  runningOwner(job) {
+    const pool = job.pool && this.jobs.find(other => other.id === job.pool && other.kind === 'pool');
+    if (pool) return ACTIVE.has(pool.status) ? `pool:${pool.id}` : null;
+    return job.group && this.activeGroups().has(job.group) ? `group:${job.group}` : null;
   }
 
-  // The title bar button shows only while there is something to move.
+  // Finished jobs that can be moved: shown in a running group's or pool's row, not moved yet.
+  movable() {
+    const moved = this.movedIds();
+    return this.jobs.filter(job => !ACTIVE.has(job.status) && !moved.has(job.id) && this.runningOwner(job));
+  }
+
+  // The rows' buttons and menus, and the title bar button, which shows only while there is something to move.
   updateMovable() {
-    const any = this.movable().length > 0;
+    const jobs = this.movable();
+    movableNow.jobs = new Set(jobs.map(job => job.id));
+    movableNow.owners = new Set(jobs.map(job => this.runningOwner(job)));
+    const any = jobs.length > 0;
     if (any !== this.anyMovable) vscode.commands.executeCommand('setContext', 'jobboard.canMoveFinished', any);
     this.anyMovable = any;
   }
 
-  async moveToFinished(ids) {
+  // Shown at once; the global state saves it in the background (a remote window's state lives on the local machine).
+  moveToFinished(ids) {
     const moved = this.movedIds();
     const added = ids.filter(id => !moved.has(id));
     if (!added.length) return;
-    await this.state.update(MOVED_KEY, [...moved, ...added]);
+    for (const id of added) this.moved.add(id);
     this.updateMovable();
     this.render(true);
     vscode.window.setStatusBarMessage(`$(archive) Moved ${added.length} job${added.length === 1 ? '' : 's'} to Finished`, 4000);
+    this.saveMoved();
   }
 
-  // A moved job is remembered while its group runs; when the group ends (or the job is removed) it is forgotten, so
-  // a group that gets new jobs later starts as one row again.
+  // The global state gets this window's moves on top of what other windows saved meanwhile.
+  saveMoved(drop = new Set()) {
+    const ids = new Set([...(this.state.get(MOVED_KEY) || []), ...this.moved].filter(id => !drop.has(id)));
+    Promise.resolve(this.state.update(MOVED_KEY, [...ids])).catch(err => console.error(`Job Board: moved jobs not saved: ${err.message}`));
+  }
+
+  // A moved job is forgotten only once it has left the list. Its group or pool ending is no reason: a pool between
+  // workers can read as ended for one refresh, and forgetting then would put the moved jobs back for good. While a
+  // group or pool has ended, its moved jobs are simply shown in its row again.
   pruneMoved() {
     const moved = this.movedIds();
-    if (!moved.size) return;
-    const running = this.activeGroups();
-    const keep = this.jobs.filter(job => moved.has(job.id) && running.has(job.group)).map(job => job.id);
-    if (keep.length < moved.size) this.state.update(MOVED_KEY, keep);
+    const listed = new Set(this.jobs.map(job => job.id));
+    const gone = new Set([...moved].filter(id => !listed.has(id)));
+    if (!gone.size) return;
+    for (const id of gone) this.moved.delete(id);
+    this.saveMoved(gone);
   }
 
   // Show the effect of rm / clean at once, before jobrun has finished and the list is read again.
@@ -651,16 +676,21 @@ class JobsProvider {
       const pools = new Set(this.jobs.filter(job => job.kind === 'pool').map(job => job.id));
       const top = this.jobs.filter(job => !pools.has(job.pool));
       const moved = this.movedIds();
+      const isMoved = job => moved.has(job.id) && !ACTIVE.has(job.status);
       // a running group with moved jobs: its running part, and its finished part (finishedPart) as an entry of its own
       const groupEntries = (g, prefix) => {
         const members = top.filter(job => job.group === g.name);
         if (!ACTIVE.has(g.status)) return [{ ...g, members, prefix }];
-        const out = members.filter(job => moved.has(job.id) && !ACTIVE.has(job.status));
-        const stay = members.filter(job => !out.includes(job));
-        const running = { ...g, members: stay, prefix, moved: out.length,
-          movable: new Set(stay.filter(job => !ACTIVE.has(job.status)).map(job => job.id)) };
-        return out.length ? [running, finishedPart(g, out, prefix)] : [running];
+        const out = members.filter(isMoved);
+        const running = { ...g, members: members.filter(job => !out.includes(job)), prefix, moved: out.length };
+        return out.length ? [running, finishedPart(g, `group:${g.name}`, out, prefix, g.jobs)] : [running];
       };
+      // a running pool's moved workers: the pool's finished part (its row under Running lists the others)
+      const poolParts = (jobs, prefix) => jobs.filter(job => job.kind === 'pool' && ACTIVE.has(job.status)).flatMap(pool => {
+        const members = this.jobs.filter(job => job.pool === pool.id);
+        const out = members.filter(isMoved);
+        return out.length ? [finishedPart(pool, `pool:${pool.id}`, out, prefix, members.length)] : [];
+      });
       const entries = (jobs, prefix = '') => {
         const ids = new Set(jobs.map(job => job.id));
         return [
@@ -668,6 +698,7 @@ class JobsProvider {
             .map(g => ({ ...g, members: g.members.filter(job => ids.has(job.id)) }))
             .filter(g => g.members.length),
           ...jobs.filter(job => !job.group),
+          ...poolParts(jobs, prefix),
         ];
       };
       const active = list => list.filter(e => ACTIVE.has(e.status)).sort((a, b) => b.started - a.started);
@@ -701,16 +732,19 @@ class JobsProvider {
     if (element.entries) return element.ordered ? entryItems(element.entries, this.jobs) : [
       ...element.entries.filter(e => e.members).map(g => groupItem(g, this.jobs)),
       ...dependencyOrder(element.entries.filter(e => !e.members)).map(item)];
-    if (element.group) {
-      const movable = element.group.movable || new Set();
-      return [...progress, ...dependencyOrder(element.group.members).map(job => jobItem(job, this.jobs, movable.has(job.id)))];
-    }
+    // a finished part's rows get ids of their own: VS Code tracks rows by id, and a row that keeps its id under another
+    // parent can be drawn in its old place
+    const partItem = job => jobItem(job, this.jobs, `${element.id}/`);
+    if (element.group) return [...progress, ...dependencyOrder(element.group.members).map(element.group.part ? partItem : item)];
     if (element.job && element.job.kind === 'pool') {
-      const members = dependencyOrder(this.jobs.filter(job => job.pool === element.job.id));
+      // a running pool leaves out the workers moved to its finished part
+      const moved = ACTIVE.has(element.job.status) ? this.movedIds() : new Set();
+      const members = dependencyOrder(this.jobs.filter(job => job.pool === element.job.id
+        && !(moved.has(job.id) && !ACTIVE.has(job.status))));
       const monitor = job => job.role === 'monitor';
       return [...progress, ...[...members.filter(monitor), ...members.filter(job => !monitor(job))].map(item)];  // details: tooltip
     }
-    if (element.job) return [...progress, ...stageItems(element.job), ...detailItems(element.job)];
+    if (element.job) return [...progress, ...stageItems(element.job, element.id), ...detailItems(element.job, element.id)];
     return [];
   }
 }
@@ -730,11 +764,12 @@ function dependencyOrder(jobs) {
   return ordered;
 }
 
-function stageItems(job) {
+// base: the id of the job's row
+function stageItems(job, base = job.id) {
   const now = Date.now() / 1000;
   return (job.stages || []).map((stage, index) => {
     const item = new vscode.TreeItem(`${index + 1}. ${stage.name}`);
-    item.id = `${job.id}-stage-${index}`;
+    item.id = `${base}-stage-${index}`;
     // a finished stage without an end time was read from an old log: its duration is unknown
     const time = stage.started && (stage.ended || stage.status === 'running') ? duration((stage.ended || now) - stage.started) : '';
     item.description = stage.status === 'pending' ? 'pending' : [progressText(stage), time].filter(Boolean).join(' · ');
@@ -770,7 +805,7 @@ function diskItem(disk) {
 
 function groupItem(group, jobs) {
   const item = new vscode.TreeItem(group.name, vscode.TreeItemCollapsibleState.Collapsed);
-  item.id = `${group.prefix || ''}group:${group.name}${group.part ? `:${group.part}` : ''}`;
+  item.id = group.part ? `${group.prefix || ''}${group.key}:${group.part}` : `${group.prefix || ''}group:${group.name}`;
   item.group = group;
   group.id = item.id;
   let [, color] = ICONS[group.status] || [];
@@ -779,22 +814,23 @@ function groupItem(group, jobs) {
   if (group.part === 'finished') {
     const counts = Object.entries(group.counts).map(([status, n]) => `${n} ${status}`).join(', ');
     item.description = [`${group.members.length} of ${group.of} jobs: ${counts}`, 'rest still running', `ended ${clock(group.ended)}`].join(' · ');
-    item.tooltip = `${group.name}: ${counts}\nFinished jobs moved here from the group's row under Running; the two rows become one ` +
-      'again when the whole group has ended.';
+    const what = group.key.startsWith('pool:') ? 'pool' : 'group';
+    item.tooltip = `${group.name}: ${counts}\nFinished jobs moved here from the ${what}'s row under Running; the two rows ` +
+      `become one again when the whole ${what} has ended.`;
     item.contextValue = 'group-part';
     return item;
   }
   item.description = describe(group, jobs, progressSplit(group, jobs) ? 'head' : 'all');
   item.tooltip = `${group.name}: ${group.status}\n${describe(group, jobs)}` +
     (group.moved ? `\n${group.moved} finished job${group.moved === 1 ? '' : 's'} moved to Finished` : '');
-  item.contextValue = ACTIVE.has(group.status) ? `group-active${(group.movable || new Set()).size ? '-movable' : ''}` : 'group-finished';
+  item.contextValue = ACTIVE.has(group.status) ? `group-active${movableNow.owners.has(`group:${group.name}`) ? '-movable' : ''}` : 'group-finished';
   return item;
 }
 
-// movable: a finished job in a running group's row, which "Move to Finished" can take out of it
-function jobItem(job, jobs = [], movable = false) {
+// idPrefix: for a row outside its usual place (a finished part), so that it does not share the id of its usual row
+function jobItem(job, jobs = [], idPrefix = '') {
   const item = new vscode.TreeItem(job.name, vscode.TreeItemCollapsibleState.Collapsed);
-  item.id = job.id;
+  item.id = `${idPrefix}${job.id}`;
   item.job = job;
   item.description = describe(job, jobs, progressSplit(job, jobs) ? 'head' : 'all');
   item.tooltip = tooltip(job);
@@ -807,7 +843,10 @@ function jobItem(job, jobs = [], movable = false) {
   // a pool no job has joined runs nothing: it can be removed at once
   const empty = job.kind === 'pool' && !(job.workers || []).length && !(job.monitors || []).length;
   item.contextValue = `${job.kind === 'pool' ? 'pool' : 'job'}-${ACTIVE.has(job.status) && !empty ? 'active' : 'finished'}`;
-  if (movable && !ACTIVE.has(job.status)) item.contextValue += '-movable';
+  // a finished job in a running group's or pool's row, or a running pool with such workers: "Move to Finished"
+  if (movableNow.jobs.has(job.id) || (item.contextValue === 'pool-active' && movableNow.owners.has(`pool:${job.id}`))) {
+    item.contextValue += '-movable';
+  }
   return item;
 }
 
@@ -827,7 +866,8 @@ function copyToClipboard(provider, text, what, rowId) {
   }, COPIED_MS);
 }
 
-function detailItems(job) {
+// base: the id of the job's row
+function detailItems(job, base = job.id) {
   const where = job.kind === 'pool' ? (job.hosts || []).join(', ')
     : [job.host, job.slurm_id && `slurm ${job.slurm_id}`, job.pid && `pid ${job.pid}`].filter(Boolean).join(', ');
   const details = [
@@ -837,7 +877,7 @@ function detailItems(job) {
   ];
   return details.filter(([, value]) => value).map(([key, value, icon]) => {
     const item = new vscode.TreeItem(key);
-    item.id = `${job.id}-${key}`;
+    item.id = `${base}-${key}`;
     item.description = String(value);
     item.tooltip = String(value);
     item.iconPath = new vscode.ThemeIcon(icon);
@@ -2121,8 +2161,10 @@ function activate(context) {
     vscode.commands.registerCommand('jobboard.resourcesRefreshInterval',
       () => pickInterval(resourcePoller, 'Refresh the Resources view', [5, 10, 15, 30, 60, 300])),
     vscode.commands.registerCommand('jobboard.moveToFinished', item => item && item.job && provider.moveToFinished([item.job.id])),
-    vscode.commands.registerCommand('jobboard.moveGroupToFinished', item => item && item.group &&
-      provider.moveToFinished(provider.movable().filter(job => job.group === item.group.name).map(job => job.id))),
+    vscode.commands.registerCommand('jobboard.moveGroupToFinished', item => {
+      const owner = item && (item.group ? `group:${item.group.name}` : item.job ? `pool:${item.job.id}` : null);
+      if (owner) provider.moveToFinished(provider.movable().filter(job => provider.runningOwner(job) === owner).map(job => job.id));
+    }),
     vscode.commands.registerCommand('jobboard.moveAllToFinished', () => provider.moveToFinished(provider.movable().map(job => job.id))),
     vscode.commands.registerCommand('jobboard.demo', () => run(['demo'], 'Started the demo jobs')),
     vscode.commands.registerCommand('jobboard.setup', () => {
