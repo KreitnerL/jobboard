@@ -71,9 +71,10 @@ SETTINGS = {
     "stall_gap_factor": (2.0, "... and this many times the longest gap between its recent steps (0: ignore gaps)"),
     "stall_min_s": (300.0, "... and at least this many seconds"),
     # what has no step time to compare with: a running job without a step yet (or with too few to time) whose log
-    # has not grown, e.g. a Slurm job that hangs before its script starts; and a pool whose list is complete while
-    # a worker still runs
-    "no_output_s": (900.0, "a running job without step times is stalled after this many seconds without new output; "
+    # is still missing or empty, e.g. a Slurm job that hangs before its script starts; and a pool whose list is
+    # complete while a worker still runs
+    "no_output_s": (900.0, "a running job without step times is stalled when its log is still missing or empty this "
+                           "many seconds after its start; "
                            "a worker still running this long after its pool's list is complete is flagged (0: never)"),
     # logs jobrun writes: beyond max_log_mb, the middle is cut; the first log_keep_head_mb and the newest
     # max_log_mb / 2 are kept
@@ -861,27 +862,25 @@ def scan_log(meta: dict, scan: dict, now: float, final: bool = False) -> None:
 
 
 def no_output_note(meta: dict, started: float, now: float) -> tuple[str | None, float | None]:
-    """Why a running job without step times may hang, and since when it counts as stalled: its log has not grown
-    for no_output_s (missing, empty or unchanged since); (None, None) while it has, or with no_output_s 0."""
+    """Why a running job without step times may hang, and since when it counts as stalled: no_output_s after its
+    start its log is still missing or empty. A log with output that stopped growing is not enough: pool workers whose
+    progress a monitor reports, and other quiet jobs, print a header and then nothing for hours."""
     limit = setting("no_output_s")
     path = meta.get("progress_file") or meta.get("log")
     try:
         info = os.stat(path) if path else None
     except OSError:
         info = None
-    since = max(started, info.st_mtime) if info and info.st_size else started
-    silent = now - since
-    if not limit or silent <= limit:
+    silent = now - started
+    if not limit or silent <= limit or (info and info.st_size):
         return None, None
     if not path:
         note = f"no output for {fmt_duration(silent)}: no log file is known"
     elif info is None:
         note = f"no output for {fmt_duration(silent)}: its log {path} does not exist"
-    elif not info.st_size:
-        note = f"no output for {fmt_duration(silent)}: its log is empty"
     else:
-        note = f"no new output for {fmt_duration(silent)} and no step to time"
-    return note, since + limit
+        note = f"no output for {fmt_duration(silent)}: its log is empty"
+    return note, started + limit
 
 
 def scan_path(meta: dict) -> Path:

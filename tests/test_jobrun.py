@@ -1487,7 +1487,10 @@ def test_no_output_note_for_a_missing_log(tmp_path, monkeypatch):
     assert jobrun_module.no_output_note(meta, started=1000.0, now=1500.0) == (None, None)
     note, at = jobrun_module.no_output_note(meta, started=1000.0, now=1700.0)
     assert "never-created.out does not exist" in note and at == 1600.0
+    Path(meta["log"]).write_text("header only, then quiet\n")  # quiet, not hung: e.g. a monitor reports progress
+    assert jobrun_module.no_output_note(meta, started=1000.0, now=1e9) == (None, None)
     monkeypatch.setenv("JOBRUN_NO_OUTPUT_S", "0")  # off
+    Path(meta["log"]).unlink()
     assert jobrun_module.no_output_note(meta, started=1000.0, now=1e9) == (None, None)
 
 

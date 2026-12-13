@@ -635,7 +635,7 @@
           "minimum": 0,
           "order": 11,
           "scope": "machine",
-          "description": "A running job without step times to compare with (no step yet, e.g. a Slurm job that hangs before its script starts) counts as stalled after this many seconds in which its log did not grow (missing, empty or unchanged). A pool whose list is complete warns about a worker that still runs this long after. 0: never. Stored in the registry's config.json (`jobrun config`), so it applies on every machine that uses the registry, also without VS Code; a JOBRUN_* environment variable takes precedence."
+          "description": "A running job without step times to compare with (no step yet, e.g. a Slurm job that hangs before its script starts) counts as stalled when its log is still missing or empty this many seconds after its start. A pool whose list is complete warns about a worker that still runs this long after. 0: never. Stored in the registry's config.json (`jobrun config`), so it applies on every machine that uses the registry, also without VS Code; a JOBRUN_* environment variable takes precedence."
         },
         "jobboard.maxLogMB": {
           "type": "number",
