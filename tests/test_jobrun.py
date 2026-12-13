@@ -80,6 +80,15 @@ def test_custom_progress_regex(jobrun):
     assert (row["done"], row["total"]) == (12, 50)
 
 
+def test_known_total_without_reading_shows_zero_of_total(jobrun):
+    jobrun("run", "--name", "quiet", "--count-regex", "completed", "--total", "10", "--", "sleep 30")
+    row = wait_for(jobrun, "quiet", "running")
+    assert (row["done"], row["total"], row["fraction"], row["finishing"]) == (0, 10, 0.0, False)
+    assert "0% 0/10" in next(l for l in jobrun("ls").stdout.splitlines() if "quiet" in l)
+    jobrun("stop", "quiet")
+    assert wait_for(jobrun, "quiet", "stopped")["done"] is None  # a finished job keeps no made-up reading
+
+
 def test_foreground_copies_output_and_returns_exit_code(jobrun):
     out = jobrun("run", "--fg", "--name", "fg", "--", "echo JOBRUN_PROGRESS 4/8; exit 2", check=False)
     assert out.returncode == 2
@@ -1457,3 +1466,60 @@ def test_held_ignores_slurm_free_memory_on_remote_nodes():
     held = jobrun_module._held(node, members, {"cpus": 24, "mem": 48e9, "gpus": 0})
     assert held["mem"] == 48e9
 
+
+
+# ---------------------------------------------------------------- jobs that hang without a step to time
+
+def test_running_job_without_output_is_stalled(jobrun, monkeypatch):
+    monkeypatch.setenv("JOBRUN_NO_OUTPUT_S", "1")
+    jobrun("run", "--name", "silent", "--count-regex", "completed", "--total", "10", "--", "sleep 30")
+    deadline = time.time() + 10
+    while not rows(jobrun)["silent"].get("stalled") and time.time() < deadline:
+        time.sleep(0.2)
+    row = rows(jobrun)["silent"]
+    assert row["stalled"] and "its log is empty" in row["stall_note"]
+    assert "its log is empty !" in next(l for l in jobrun("ls").stdout.splitlines() if "silent" in l)
+
+
+def test_no_output_note_for_a_missing_log(tmp_path, monkeypatch):
+    monkeypatch.setenv("JOBRUN_NO_OUTPUT_S", "600")
+    meta = {"log": str(tmp_path / "never-created.out")}
+    assert jobrun_module.no_output_note(meta, started=1000.0, now=1500.0) == (None, None)
+    note, at = jobrun_module.no_output_note(meta, started=1000.0, now=1700.0)
+    assert "never-created.out does not exist" in note and at == 1600.0
+    monkeypatch.setenv("JOBRUN_NO_OUTPUT_S", "0")  # off
+    assert jobrun_module.no_output_note(meta, started=1000.0, now=1e9) == (None, None)
+
+
+def test_pool_flags_a_silent_worker_and_one_left_running_after_the_list(monkeypatch):
+    monkeypatch.setenv("JOBRUN_NO_OUTPUT_S", "600")
+    busy = member("a", done=40, total=100, progress_at=1000.0)
+    hung = member("hung", slurm_id="412999", host="ceres", stalled=True, stalled_at=900.0,
+                  stall_note="no output for 15m: its log /x.out does not exist")
+    row = jobrun_module.pool_row({**POOL, "total": 100}, [busy, hung], now=1100.0)
+    assert (row["status"], row["degraded"], row["stalled"]) == ("running", "warn", False)
+    assert "worker hung (ceres slurm 412999) may hang" in row["events"][-1]["message"]
+    assert "jobrun stop id-hung" in row["events"][-1]["message"]
+    # every item done, other workers ended; one worker still runs long after
+    done = member("a", "done", done=100, total=100, progress_at=1000.0)
+    lingering = member("hung", slurm_id="412999", host="ceres")
+    row = jobrun_module.pool_row({**POOL, "total": 100}, [done, lingering], now=1700.0)
+    assert row["finishing"] and row["degraded"] == "warn" and row["events"][-1]["at"] == 1600.0
+    message = row["events"][-1]["message"]
+    assert "all 100/100 items done 11m40s ago, but 1 worker still runs" in message
+    assert "jobrun stop id-hung" in message
+    assert not jobrun_module.pool_row({**POOL, "total": 100}, [done, lingering], now=1300.0)["events"]  # not yet
+
+
+def test_stopped_slurm_job_still_completing_shows_stopping(tmp_path, monkeypatch):
+    monkeypatch.setattr(jobrun_module, "HOME", tmp_path)
+    monkeypatch.setattr(jobrun_module.getpass, "getuser", lambda: "me")
+    fake_slurm(monkeypatch, {"sacct": "43|CANCELLED by 1|0:0|2026-12-12T22:53:12|2026-12-13T11:40:51|ceres\n"
+                                      "44|CANCELLED by 1|0:0|2026-12-12T22:53:12|2026-12-13T11:40:51|ceres\n",
+                             "squeue": "43\n"})
+    slurm = jobrun_module.query_slurm(["43", "44"])
+    meta = {"id": "j43", "kind": "slurm", "slurm_id": 43}
+    status, _, _, reason = jobrun_module.job_status(meta, slurm, time.time())
+    assert status == "stopping" and "COMPLETING" in reason
+    status, _, _, reason = jobrun_module.job_status({**meta, "id": "j44", "slurm_id": 44}, slurm, time.time())
+    assert (status, reason) == ("stopped", None)

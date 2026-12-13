@@ -17,6 +17,7 @@ const ICONS = {
   done: ['pass-filled', 'testing.iconPassed'],
   error: ['error', 'testing.iconFailed'],           // non-zero exit, signal, time limit, out of memory
   stopped: ['debug-stop', 'charts.orange'],         // stopped while running
+  stopping: ['debug-stop', 'charts.yellow'],        // ended, but Slurm still releases it (COMPLETING)
   cancelled: ['circle-slash', 'disabledForeground'],  // never started
   lost: ['warning', 'charts.orange'],               // supervisor vanished, outcome unknown
   ended: ['circle-large-outline', undefined],       // tracked process ended, exit code unknown
@@ -42,7 +43,8 @@ function explicitValue(key) {
 // Settings that jobrun itself uses, kept in the registry's config.json so they also hold for jobs started outside
 // VS Code and on other machines: VS Code setting -> `jobrun config` key.
 const SHARED_SETTINGS = {
-  stallFactor: 'stall_factor', stallGapFactor: 'stall_gap_factor', stallMinSeconds: 'stall_min_s', maxLogMB: 'max_log_mb',
+  stallFactor: 'stall_factor', stallGapFactor: 'stall_gap_factor', stallMinSeconds: 'stall_min_s', noOutputSeconds: 'no_output_s',
+  maxLogMB: 'max_log_mb',
   logKeepHeadMB: 'log_keep_head_mb',
   autoCleanDays: 'auto_clean_days',
 };
@@ -161,6 +163,11 @@ function progressText(item) {
 
 // Time since the last step next to the average step time, so a hanging job stands out; ⚠ once it is well
 // overdue (`stalled`, decided by jobrun).
+// Why a stalled job may hang: no step for far longer than usual, or (no step times to compare with) no output.
+function stallText(job) {
+  return job.stall_note || `no step for ${duration(job.idle_s)} (average step ${duration(job.step_s)})`;
+}
+
 function lastStep(job) {
   const average = job.step_s ? ` (avg ${duration(job.step_s)})` : '';
   return `${job.stalled ? '⚠ ' : ''}last step ${duration(job.idle_s)} ago${average}`;
@@ -245,6 +252,7 @@ function describe(job, jobs = [], part = 'all') {
     if (job.finishing) parts.push('finishing');
     else if (job.eta && show.has('eta')) parts.push(eta(job.eta));
     if (job.idle_s != null && (show.has('lastStep') || job.stalled)) parts.push(lastStep(job));
+    else if (job.stalled && job.stall_note) parts.push(`⚠ ${job.stall_note}`);
     if (show.has('elapsed')) parts.push(duration(job.elapsed_s));
   } else {
     parts.push(job.reason ? `${job.status}: ${job.reason}` : job.status);
@@ -275,13 +283,11 @@ function progressItem(entry, jobs) {
   return item;
 }
 
-function tooltip(job) {
-  const md = new vscode.MarkdownString();
+// The details of a job or pool, [key, value] (empty values included): its tooltip and Copy Details.
+function detailRows(job) {
   const where = job.kind === 'pool' ? (job.hosts || []).join(', ')
     : [job.host, job.slurm_id && `slurm ${job.slurm_id}`, job.pid && `pid ${job.pid}`].filter(Boolean).join(', ');
-  md.appendMarkdown(`$(${(ICONS[job.status] || ['circle-outline'])[0].split('~')[0]}) **${job.name}** — ${job.status}\n\n`);
-  md.supportThemeIcons = true;
-  const rows = [
+  return [
     ['id', job.id], ['where', where], ['started', job.started && new Date(job.started * 1000).toLocaleString()],
     ['ended', job.ended && new Date(job.ended * 1000).toLocaleString()], ['elapsed', duration(job.elapsed_s)],
     ['progress', job.done != null ? `${job.done}${job.total ? ` / ${job.total}` : ''}` : ''],
@@ -295,8 +301,35 @@ function tooltip(job) {
     ['workers', job.kind === 'pool' && `${job.active_workers} running of ${(job.workers || []).length}${(job.monitors || []).length ? `, ${job.monitors.length} monitor` : ''}`],
     ['last item', job.item_label],
   ];
-  for (const [key, value] of rows) if (value) md.appendMarkdown(`${key}: \`${value}\`  \n`);
-  if (job.stalled) md.appendMarkdown(`\n*No step for ${duration(job.idle_s)}, far longer than the average step (${duration(job.step_s)}) and the usual pauses between steps: the job may hang.*\n\n`);
+}
+
+// A job's or pool's details as plain text, for the clipboard: what its tooltip shows.
+function detailsText(job, jobs = []) {
+  const lines = [`${job.name} — ${job.status}`, ...detailRows(job).filter(([, value]) => value).map(([key, value]) => `${key}: ${value}`)];
+  if (job.kind === 'pool') {
+    for (const member of jobs.filter(other => other.pool === job.id)) {
+      const where = [member.host, member.slurm_id && `slurm ${member.slurm_id}`, member.pid && `pid ${member.pid}`].filter(Boolean).join(' ');
+      const state = member.reason ? `${member.status}: ${member.reason}` : member.status;
+      lines.push(`${member.role === 'monitor' ? 'monitor' : 'worker'} ${member.name}: ` +
+        [member.id, state, where, duration(member.elapsed_s), member.item_label && `last item ${member.item_label}`].filter(Boolean).join(' · '));
+    }
+  }
+  if ((job.events || []).length) {
+    lines.push(`reported problems (${job.event_count} in total${job.event_count > job.events.length ? `, newest ${job.events.length}` : ''}):`);
+    for (const event of job.events) lines.push(`  ${event.level}${event.at ? ` at ${new Date(event.at * 1000).toLocaleTimeString()}` : ''}: ${event.message}`);
+  }
+  if (job.cmd) lines.push(`cmd: ${job.cmd}`);
+  if (job.last_line) lines.push(`last line: ${job.last_line}`);
+  return lines.join('\n') + '\n';
+}
+
+function tooltip(job) {
+  const md = new vscode.MarkdownString();
+  md.appendMarkdown(`$(${(ICONS[job.status] || ['circle-outline'])[0].split('~')[0]}) **${job.name}** — ${job.status}\n\n`);
+  md.supportThemeIcons = true;
+  for (const [key, value] of detailRows(job)) if (value) md.appendMarkdown(`${key}: \`${value}\`  \n`);
+  if (job.stalled) md.appendMarkdown(job.stall_note ? `\n*The job may hang: ${job.stall_note}.*\n\n`
+    : `\n*No step for ${duration(job.idle_s)}, far longer than the average step (${duration(job.step_s)}) and the usual pauses between steps: the job may hang.*\n\n`);
   if ((job.events || []).length) {
     md.appendMarkdown(`\n**Reported problems** (JOBRUN_EVENT, ${job.event_count} in total${job.event_count > job.events.length ? `, newest ${job.events.length}` : ''}):\n\n`);
     for (const event of job.events) {
@@ -422,7 +455,7 @@ const movableNow = { jobs: new Set(), owners: new Set() };
 function finishedPart(owner, key, members, prefix, of) {
   const counts = {};
   for (const job of members) counts[job.status] = (counts[job.status] || 0) + 1;
-  const status = ['error', 'lost', 'stopped', 'cancelled', 'ended'].find(s => counts[s]) || 'done';
+  const status = ['error', 'lost', 'stopped', 'stopping', 'cancelled', 'ended'].find(s => counts[s]) || 'done';
   const started = Math.min(...members.map(job => job.started || Infinity));
   return { name: owner.name, key, part: 'finished', status, members, prefix, counts, of, started,
     ended: Math.max(...members.map(job => job.ended || job.started || 0)) };
@@ -579,7 +612,7 @@ class JobsProvider {
       ...this.groups.map(g => [`group:${g.name}`, { status: g.status }])]);
     const events = notifyEvents();
     if (!seen.size || !events.size) return;
-    const EVENT = { done: 'done', ended: 'done', error: 'error', lost: 'error', stopped: 'stopped', cancelled: 'cancelled' };
+    const EVENT = { done: 'done', ended: 'done', error: 'error', lost: 'error', stopped: 'stopped', stopping: 'stopped', cancelled: 'cancelled' };
     const withLog = (show, text, job) => job.log ? show(text, 'Open Log').then(choice => { if (choice) openLog(job); }) : show(text);
     const pools = new Set(this.jobs.filter(job => job.kind === 'pool').map(job => job.id));
     for (const job of this.jobs) {
@@ -597,7 +630,7 @@ class JobsProvider {
           `${label} ${outcome}${job.elapsed_s != null ? ` after ${duration(job.elapsed_s)}` : ''}`, job);
       }
       if (job.stalled && !before.stalled && events.has('stalled')) {
-        withLog(vscode.window.showWarningMessage, `${label} may hang: no step for ${duration(job.idle_s)} (average step ${duration(job.step_s)})`, job);
+        withLog(vscode.window.showWarningMessage, `${label} may hang: ${stallText(job)}`, job);
       }
       if ((job.event_count || 0) > (before.events || 0) && events.has('event')) {
         const newest = (job.events || []).slice(-1)[0];
@@ -742,7 +775,8 @@ class JobsProvider {
       const members = dependencyOrder(this.jobs.filter(job => job.pool === element.job.id
         && !(moved.has(job.id) && !ACTIVE.has(job.status))));
       const monitor = job => job.role === 'monitor';
-      return [...progress, ...[...members.filter(monitor), ...members.filter(job => !monitor(job))].map(item)];  // details: tooltip
+      return [...progress, ...detailItems(element.job, element.id),
+        ...[...members.filter(monitor), ...members.filter(job => !monitor(job))].map(item)];
     }
     if (element.job) return [...progress, ...stageItems(element.job, element.id), ...detailItems(element.job, element.id)];
     return [];
@@ -2186,6 +2220,8 @@ function activate(context) {
       if (item.job.cwd) vscode.commands.executeCommand('revealInExplorer', vscode.Uri.file(item.job.cwd));
     }),
     vscode.commands.registerCommand('jobboard.copyCommand', item => copyToClipboard(provider, item.job.cmd || '', 'command', item.rowId)),
+    vscode.commands.registerCommand('jobboard.copyDetails', item =>
+      copyToClipboard(provider, detailsText(item.job, provider.jobs), `details of ${item.job.name}`)),
     vscode.commands.registerCommand('jobboard.copyId', item => copyToClipboard(provider, item.job.id, `job id ${item.job.id}`, item.rowId)),
     vscode.commands.registerCommand('jobboard.copyPid', item => {
       const [what, id] = item.job.pid ? ['pid', item.job.pid] : ['Slurm job id', item.job.slurm_id];

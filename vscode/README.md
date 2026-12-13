@@ -159,8 +159,10 @@ steps, twice the longest gap between its recent steps, and 5 minutes, the job is
 orange icon in the sidebar, `!` in `jobrun ls`, `"stalled": true` in `ls --json`, and `jobrun wait --any` returns.
 The average and the gaps cover the same last 15 steps as the rate, up to the last step. The gap term matters for
 jobs whose steps arrive in bursts, such as parallel workers that finish together: their average step is much
-shorter than the usual pause between bursts. Jobs that are waiting, have no timed step yet in the current stage, or
-are past their total ("finishing") are never flagged. For loops with millions of steps, report by time, not per step,
+shorter than the usual pause between bursts. Jobs that are waiting or past their total ("finishing") are never
+flagged. A running job with no step to time yet (none, or only one, in the current stage) is flagged when its log
+has not grown for 15 minutes (`no_output_s`): missing, empty or unchanged, e.g. a Slurm job that hangs before its
+script starts and never creates its output file. For loops with millions of steps, report by time, not per step,
 so the log stays small:
 
 ```python
@@ -218,6 +220,8 @@ item. `--item-regex` counts lines of programs that print no markers.
 |---|---|
 | a worker runs | running |
 | a worker fails while others run | running, with a warning (the others take over its items) |
+| a worker has no output for 15 minutes (`no_output_s`) | running, with a warning naming the worker and how to stop it |
+| list complete, a worker still runs 15 minutes later | running ("finishing"), with a warning naming the worker and how to stop it |
 | all workers ended, list complete | done (with a warning if a worker failed) |
 | all workers ended successfully, items left | done, with a warning: items may be unprocessed, or the count is stale |
 | a worker failed and items are left, or every worker failed | error |
@@ -277,6 +281,7 @@ comma-separated. With `jobrun sbatch --after <slurm job>`, Slurm's own `--depend
 | done | ✓ | exit code 0 |
 | error | ✗ | non-zero exit, killed by a signal, time limit, out of memory (the reason is shown) |
 | stopped | ■ | stopped by `jobrun stop` / `scancel` while running |
+| stopping | ■ | a Slurm job that ended (usually stopped), but whose node still releases it (`squeue`: COMPLETING); becomes its final status once it has left the queue |
 | cancelled | ⊘ | never started: a dependency failed, or stopped while waiting |
 | lost | ⚠ | the supervisor vanished without recording an exit (e.g. reboot) |
 | ended | ○ | a tracked process ended; its exit code is unknown |
@@ -405,6 +410,7 @@ jobrun config auto_clean_days=90     # set; `--unset KEY` goes back to the defau
 | Key | Default | |
 |---|---|---|
 | `stall_factor` · `stall_gap_factor` · `stall_min_s` | 4 · 2 · 300 | A running job is **stalled** (⚠) after this many average step times without progress, this many times the longest recent gap between steps (0: ignore gaps), and at least this many seconds |
+| `no_output_s` | 900 | A running job without step times is **stalled** after this many seconds in which its log did not grow; a pool warns about a worker still running this long after its list is complete (0: never) |
 | `max_log_mb` · `log_keep_head_mb` | 512 · 16 | Log cap, and the start of the log that is always kept (see [Logs](#logs)) |
 | `auto_clean_days` | 0 (never) | **Delete** finished jobs that ended more than N days ago, with the logs jobrun wrote; checked at most once an hour |
 

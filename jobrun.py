@@ -70,6 +70,11 @@ SETTINGS = {
     "stall_factor": (4.0, "a job is stalled after this many average step times without progress"),
     "stall_gap_factor": (2.0, "... and this many times the longest gap between its recent steps (0: ignore gaps)"),
     "stall_min_s": (300.0, "... and at least this many seconds"),
+    # what has no step time to compare with: a running job without a step yet (or with too few to time) whose log
+    # has not grown, e.g. a Slurm job that hangs before its script starts; and a pool whose list is complete while
+    # a worker still runs
+    "no_output_s": (900.0, "a running job without step times is stalled after this many seconds without new output; "
+                           "a worker still running this long after its pool's list is complete is flagged (0: never)"),
     # logs jobrun writes: beyond max_log_mb, the middle is cut; the first log_keep_head_mb and the newest
     # max_log_mb / 2 are kept
     "max_log_mb": (512.0, "cap for the logs jobrun writes (0: no cap); beyond it the middle of the log is cut"),
@@ -84,6 +89,8 @@ SUPERVISOR_VERSION = 2  # supervisors from 2 on reload edited settings
 ACTIVE = ("starting", "waiting", "running", "unknown")
 # "lost" may recover (NFS hiccup, supervisor between child exit and exit file), so it is never cached.
 FINAL = ("done", "error", "stopped", "cancelled", "ended")
+# "stopping" (a Slurm job that ended but that its node still releases, squeue state COMPLETING) is neither active nor
+# final: it becomes its sacct status once the job has left the queue.
 # done: exit 0. error: non-zero exit, signal, time limit, out of memory (see the row's reason). stopped: by `jobrun stop`
 # (or scancel) while running. cancelled: never started (dependency failed, or stopped while waiting). ended: a
 # tracked process ended with an unknown exit code. lost: the supervisor vanished without recording an exit.
@@ -113,6 +120,7 @@ SLURM_STATES = {  # sacct state -> (status, reason)
     "BOOT_FAIL": ("error", "boot failure"), "DEADLINE": ("error", "deadline"), "TIMEOUT": ("error", "time limit"),
     "OUT_OF_MEMORY": ("error", "out of memory"), "CANCELLED": ("stopped", None), "PREEMPTED": ("stopped", "preempted"),
 }
+COMPLETING_NOTE = "Slurm: COMPLETING, the node is still releasing the job"
 
 
 # ---------------------------------------------------------------- files
@@ -312,11 +320,26 @@ def query_slurm(ids: list[str]) -> dict[str, dict]:
     pending = [slurm_id for slurm_id, job in info.items() if job["status"] == "waiting"]
     for slurm_id, start in _pending_starts(pending).items():
         info[slurm_id].update(start)
+    for slurm_id in _completing([slurm_id for slurm_id, job in info.items() if job["status"] not in ACTIVE]):
+        info[slurm_id]["completing"] = True
     try:
         write_json(cache_path, {"time": time.time(), "info": info})
     except OSError:
         pass
     return info
+
+
+def _completing(ids: list[str]) -> set[str]:
+    """Of jobs that sacct reports as ended, those still in the queue as COMPLETING: sacct records the end (e.g.
+    CANCELLED) at once, while the node may take minutes, or hang, releasing the job."""
+    if not ids or not shutil.which("squeue"):
+        return set()
+    try:
+        out = subprocess.run(["squeue", "-h", "-t", "CG", "-u", getpass.getuser(), "-O", "JobID"],
+                             capture_output=True, text=True, timeout=15).stdout
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    return set(ids) & {line.strip() for line in out.splitlines()}
 
 
 def _pending_starts(ids: list[str]) -> dict[str, dict]:
@@ -604,7 +627,11 @@ def job_status(meta: dict, slurm: dict, now: float) -> tuple[str, float | None, 
         info = slurm.get(str(meta.get("slurm_id")))
         if not info:
             return "unknown", None, None, None
-        return info["status"], info["ended"], info["exit_code"], info.get("reason")
+        status, reason = info["status"], info.get("reason")
+        if info.get("completing") and status not in ACTIVE:
+            reason = COMPLETING_NOTE + (f"; {reason}" if reason else "")
+            status = "stopping" if status == "stopped" else status
+        return status, info["ended"], info["exit_code"], reason
     if kind == "process":
         heartbeat = _file(job_id, ".hb")
         if meta.get("host") == HOST:
@@ -833,6 +860,30 @@ def scan_log(meta: dict, scan: dict, now: float, final: bool = False) -> None:
         stages[-1]["total"] = default_total
 
 
+def no_output_note(meta: dict, started: float, now: float) -> tuple[str | None, float | None]:
+    """Why a running job without step times may hang, and since when it counts as stalled: its log has not grown
+    for no_output_s (missing, empty or unchanged since); (None, None) while it has, or with no_output_s 0."""
+    limit = setting("no_output_s")
+    path = meta.get("progress_file") or meta.get("log")
+    try:
+        info = os.stat(path) if path else None
+    except OSError:
+        info = None
+    since = max(started, info.st_mtime) if info and info.st_size else started
+    silent = now - since
+    if not limit or silent <= limit:
+        return None, None
+    if not path:
+        note = f"no output for {fmt_duration(silent)}: no log file is known"
+    elif info is None:
+        note = f"no output for {fmt_duration(silent)}: its log {path} does not exist"
+    elif not info.st_size:
+        note = f"no output for {fmt_duration(silent)}: its log is empty"
+    else:
+        note = f"no new output for {fmt_duration(silent)} and no step to time"
+    return note, since + limit
+
+
 def scan_path(meta: dict) -> Path:
     """Each `jobrun edit` of the progress settings starts a fresh scan file (scan_rev)."""
     rev = meta.get("scan_rev") or 0
@@ -920,6 +971,8 @@ def snapshot(meta: dict, slurm: dict) -> dict:
     idle_s = max(0.0, now - since) if status == "running" and since else None
     planned = meta.get("stages") or []
     stage_list = stage_rows(meta, stages, status, ended)
+    # a known total but no reading yet: show 0/N rather than nothing (not on a pool's worker: the pool counts the list)
+    shown = 0 if done is None and total and status in ACTIVE and not meta.get("pool") else done
     row = {key: meta.get(key) for key in ("id", "name", "group", "kind", "host", "slurm_id", "pid", "cwd", "log")}
     # declared budget: the newest JOBRUN_BUDGET line, with --cpus/--mem/--gpus (run, edit) taking precedence per key
     row["budget"] = {**(scan.get("budget") or {}), **(meta.get("budget") or {})} or None
@@ -928,7 +981,7 @@ def snapshot(meta: dict, slurm: dict) -> dict:
         cmd=shlex.join(meta.get("cmd") or []), status=status, exit_code=exit_code, started=started, ended=ended,
         elapsed_s=None if status == "waiting" or (meta.get("after") and meta.get("pid") is None and
                                                    meta.get("kind") == "process") else (ended or now) - started,
-        done=done, total=total, fraction=done / total if done is not None and total else None,
+        done=shown, total=total, fraction=shown / total if shown is not None and total else None,
         rate_per_s=rate, eta=eta, last_line=last_log_line(meta), progress_at=current.get("progress_at"),
         step_s=step_s, idle_s=idle_s,
         # at or past the total but still running: an untracked final phase (or a too small --total)
@@ -941,6 +994,10 @@ def snapshot(meta: dict, slurm: dict) -> dict:
     )
     # a finishing job has no steps left to time its silence against
     row["stalled"] = not row["finishing"] and is_stalled(current, idle_s, step_s)
+    row["stall_note"] = row["stalled_at"] = None
+    if status == "running" and not row["finishing"] and step_s is None:
+        row["stall_note"], row["stalled_at"] = no_output_note(meta, started, now)
+        row["stalled"] = row["stall_note"] is not None
     # problems the job reported itself (JOBRUN_EVENT lines); degraded is the most severe level seen
     events = scan.get("events") or []
     row.update(events=events[-5:], event_count=scan.get("event_count", 0), degraded=scan.get("degraded"))
@@ -962,7 +1019,7 @@ def snapshot(meta: dict, slurm: dict) -> dict:
     except OSError:
         row["log_bytes"] = None
     row["log_dropped"] = dropped_bytes(job_id) if meta.get("log_owned") else 0
-    if status in FINAL:
+    if status in FINAL and not slurm_info.get("completing"):
         state["final"] = row
     try:
         write_json(state_path, state)
@@ -997,6 +1054,8 @@ def snapshots(metas: list[dict]) -> list[dict]:
         for key in ("pool", "role", "items", "item_rate", "item_label", "item_at", "item_idle_s"):
             row.setdefault(key, None)
         row.setdefault("item_stalled", False)
+        row.setdefault("stall_note", None)
+        row.setdefault("stalled_at", None)
         deps = [d for d in (by_id.get(dep) or snapshot_or_none(dep, slurm) for dep in row["after"]) if d]
         row["after_names"] = [d["name"] for d in deps]
         if row["status"] == "running" and any(d["status"] in ACTIVE for d in deps):
@@ -1006,7 +1065,7 @@ def snapshots(metas: list[dict]) -> list[dict]:
             row["waiting_for"] = [d["name"] + ("" if d["status"] in ACTIVE else f" ({d['status']})")
                                   for d in deps if d["status"] != "done"] or (
                 ["Slurm queue"] if row["kind"] == "slurm" else [])
-        elif deps and row["status"] in ("stopped", "error", "lost") and any(
+        elif deps and row["status"] in ("stopped", "stopping", "error", "lost") and any(
                 d["status"] in ACTIVE or (d["ended"] or now) > (row["ended"] or now) for d in deps):
             # ended before its dependencies did: it was still waiting (inside its own script), never started
             row.update(status="cancelled", elapsed_s=None, reason=f"{row['status']} while waiting")
@@ -1054,6 +1113,8 @@ def pool_row(meta: dict, members: list[dict], now: float, stopped: bool = False)
     for r in workers:
         r["share"] = r["items"] / items if items and r.get("items") is not None else None
     done, total = (source["done"], source["total"]) if source else (items, meta.get("total"))
+    if done is None and total and active:  # a known total but nothing finished yet: 0/N
+        done = 0
     live = source if source and source["status"] in ACTIVE else None
     item_rate = sum(r.get("item_rate") or 0 for r in active) or None
     rate = ((live or {}).get("rate_per_s") or item_rate) if active else None
@@ -1072,7 +1133,7 @@ def pool_row(meta: dict, members: list[dict], now: float, stopped: bool = False)
     reason, incomplete = None, False
     if active:
         status = next(s for s in ("running", "starting", "waiting", "unknown") if any(r["status"] == s for r in active))
-    elif stopped and (not workers or any(r["status"] == "stopped" for r in workers)):
+    elif stopped and (not workers or any(r["status"] in ("stopped", "stopping") for r in workers)):
         status = "stopped"
         if not workers:
             reason = "stopped before any worker joined"
@@ -1083,7 +1144,7 @@ def pool_row(meta: dict, members: list[dict], now: float, stopped: bool = False)
     else:
         succeeded = [r for r in workers if r["status"] in ("done", "ended")]
         if not succeeded:
-            status = next(s for s in ("error", "lost", "stopped", "cancelled") if any(r["status"] == s for r in workers))
+            status = next(s for s in ("error", "lost", "stopped", "stopping", "cancelled") if any(r["status"] == s for r in workers))
         elif open_items and len(succeeded) < len(workers):
             status, reason = "error", f"no workers left; {total - done} of {total} items open"
         else:
@@ -1093,6 +1154,24 @@ def pool_row(meta: dict, members: list[dict], now: float, stopped: bool = False)
                 events.append({"level": "warn", "at": ended, "message":
                                f"all workers ended, but progress is {done}/{total}: items may be unprocessed, or the "
                                f"count is stale; check the list"})
+    finishing = bool(active) and bool(total) and done is not None and done >= total
+    progress_at = max([r.get("progress_at") or 0 for r in members] + [r.get("item_at") or 0 for r in members],
+                      default=0) or None
+    # what a worker's own row shows only reaches the user through its pool: a worker without output, and workers
+    # still running long after the list was complete (hung, or never got an item)
+    limit = setting("no_output_s")
+    for r in active:
+        if r.get("stall_note") and r.get("stalled"):
+            events.append({"level": "warn", "at": r.get("stalled_at"), "message":
+                           f"worker {r['name']} ({worker_where(r)}) may hang: {r['stall_note']}; "
+                           f"stop it with `jobrun stop {r['id']}`"})
+    if finishing and limit and progress_at and now - progress_at > limit:
+        left = ", ".join(f"{r['name']} ({worker_where(r)}, {r['id']})" for r in active)
+        events.append({"level": "warn", "at": progress_at + limit, "message":
+                       f"all {done}/{total} items done {fmt_duration(now - progress_at)} ago, but {len(active)} "
+                       f"worker{'s' if len(active) > 1 else ''} still run{'' if len(active) > 1 else 's'}: {left}; "
+                       f"if {'they hang' if len(active) > 1 else 'it hangs'}: "
+                       f"`jobrun stop {' '.join(r['id'] for r in active)}`"})
     events.sort(key=lambda e: e.get("at") or 0)
     hidden = sum(r.get("event_count") or 0 for r in members) - sum(len(r.get("events") or []) for r in members)
     events = [{**e, "n": hidden + i + 1} for i, e in enumerate(events)]
@@ -1105,7 +1184,6 @@ def pool_row(meta: dict, members: list[dict], now: float, stopped: bool = False)
         idles = [r["item_idle_s"] for r in counting if r.get("item_idle_s") is not None]
         stalled = bool(counting) and all(r.get("item_stalled") for r in counting)
         idle_s, step_s = (min(idles) if idles else None), None
-    finishing = bool(active) and bool(total) and done is not None and done >= total
     newest = max((r for r in workers if r.get("item_at")), key=lambda r: r["item_at"], default=None)
     last_line = (f"{newest['name']}: {newest['item_label']}" if newest and newest.get("item_label")
                  else (source or {}).get("last_line"))
@@ -1118,11 +1196,11 @@ def pool_row(meta: dict, members: list[dict], now: float, stopped: bool = False)
         "done": done, "total": total, "fraction": done / total if done is not None and total else None,
         "rate_per_s": rate, "eta": now + (total - done) / rate if rate and open_items and active else None,
         "last_line": last_line,
-        "progress_at": max([r.get("progress_at") or 0 for r in members] + [r.get("item_at") or 0 for r in members],
-                           default=0) or None,
+        "progress_at": progress_at,
         "step_s": step_s, "idle_s": idle_s if status == "running" else None, "finishing": finishing,
         "stage": None, "stage_no": None, "stage_of": None, "stages": [], "reason": reason,
         "stalled": stalled and status == "running" and not finishing,
+        "stall_note": (live or {}).get("stall_note") if stalled and status == "running" and not finishing else None,
         "events": events[-5:], "event_count": hidden + len(events),
         "degraded": max(levels, key=EVENT_LEVELS.index) if levels else None,
         "log_bytes": None, "log_dropped": 0, "pool": None, "role": None, "items": items,
@@ -1131,6 +1209,12 @@ def pool_row(meta: dict, members: list[dict], now: float, stopped: bool = False)
         "hosts": sorted({r["host"] for r in (active or workers) if r.get("host")}), "incomplete": incomplete,
         **({"waiting_for": waiting_for or ["workers"]} if status == "waiting" else {}),
     }
+
+
+def worker_where(row: dict) -> str:
+    """Where a pool's worker runs: host, Slurm job id or pid."""
+    return " ".join(filter(None, [row.get("host"), row.get("slurm_id") and f"slurm {row['slurm_id']}",
+                                  not row.get("slurm_id") and row.get("pid") and f"pid {row['pid']}"])) or "?"
 
 
 def group_rows(rows: list[dict]) -> list[dict]:
@@ -1146,7 +1230,8 @@ def group_rows(rows: list[dict]) -> list[dict]:
         if active:
             status = next(s for s in ("running", "starting", "waiting", "unknown") if any(r["status"] == s for r in active))
         else:  # the most severe outcome
-            status = next((s for s in ("error", "lost", "stopped", "cancelled", "ended") if any(r["status"] == s for r in jobs)),
+            status = next((s for s in ("error", "lost", "stopped", "stopping", "cancelled", "ended")
+                           if any(r["status"] == s for r in jobs)),
                           "done")
         # summing only makes sense when every member counts the same kind of thing towards a known total
         total = sum(r["total"] for r in jobs) if all(r["total"] for r in jobs) else None
@@ -2720,7 +2805,7 @@ def fmt_eta(eta: float | None) -> str:
 def fmt_idle(row: dict) -> str:
     """Time since the last step, with the average step time when known; "!" marks a likely stall."""
     if row.get("idle_s") is None:
-        return ""
+        return f"{row['stall_note']} !" if row.get("stalled") and row.get("stall_note") else ""
     average = f" (avg {fmt_duration(row['step_s'])})" if row.get("step_s") else ""
     return f"{fmt_duration(row['idle_s'])} ago{average}{' !' if row.get('stalled') else ''}"
 
@@ -3523,8 +3608,9 @@ def cmd_wait(args) -> int:
                     lines.append(_wait_line(row, f"... and {new - len(shown)} earlier events (jobrun show {job_id})"))
                 ok = False
             if row["status"] in ACTIVE and row.get("stalled") and not was_stalled:
-                lines.append(_wait_line(row, f"stalled: no step for {fmt_duration(row['idle_s'])} "
-                                             f"(average step {fmt_duration(row['step_s'])})"))
+                lines.append(_wait_line(row, f"stalled: {row['stall_note']}" if row.get("stall_note") else
+                                        f"stalled: no step for {fmt_duration(row['idle_s'])} "
+                                        f"(average step {fmt_duration(row['step_s'])})"))
                 ok = False
             baseline[job_id] = (baseline.get(job_id, (0, False))[0], bool(row.get("stalled")))
 

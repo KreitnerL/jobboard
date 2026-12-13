@@ -113,6 +113,10 @@
         "title": "Copy Job ID"
       },
       {
+        "command": "jobboard.copyDetails",
+        "title": "Copy Details"
+      },
+      {
         "command": "jobboard.stopGroup",
         "title": "Stop Group",
         "icon": "$(debug-stop)"
@@ -347,6 +351,16 @@
           "group": "2_info@2"
         },
         {
+          "command": "jobboard.copyId",
+          "when": "view == jobboard.jobs && viewItem =~ /^(job|pool)-/",
+          "group": "2_info@3"
+        },
+        {
+          "command": "jobboard.copyDetails",
+          "when": "view == jobboard.jobs && viewItem =~ /^(job|pool)-/",
+          "group": "2_info@4"
+        },
+        {
           "command": "jobboard.stop",
           "when": "view == jobboard.jobs && viewItem == job-active",
           "group": "3_manage@1"
@@ -452,6 +466,10 @@
         },
         {
           "command": "jobboard.moveGroupToFinished",
+          "when": "false"
+        },
+        {
+          "command": "jobboard.copyDetails",
           "when": "false"
         }
       ]
@@ -610,6 +628,14 @@
           "order": 11,
           "scope": "machine",
           "description": "A job counts as stalled only after at least this many seconds without progress. Stored in the registry's config.json (`jobrun config`), so it applies on every machine that uses the registry, also without VS Code; a JOBRUN_* environment variable takes precedence."
+        },
+        "jobboard.noOutputSeconds": {
+          "type": "number",
+          "default": 900,
+          "minimum": 0,
+          "order": 11,
+          "scope": "machine",
+          "description": "A running job without step times to compare with (no step yet, e.g. a Slurm job that hangs before its script starts) counts as stalled after this many seconds in which its log did not grow (missing, empty or unchanged). A pool whose list is complete warns about a worker that still runs this long after. 0: never. Stored in the registry's config.json (`jobrun config`), so it applies on every machine that uses the registry, also without VS Code; a JOBRUN_* environment variable takes precedence."
         },
         "jobboard.maxLogMB": {
           "type": "number",
