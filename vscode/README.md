@@ -8,7 +8,7 @@ which starts and tracks the jobs, and a **skill for coding agents** (Claude Code
 the jobs they start show up on the board too. One installer sets up all three, and asks about each:
 
 ```bash
-curl -fsSL https://github.com/KreitnerL/jobboard/releases/download/v0.12.0/install.sh | sh
+curl -fsSL https://github.com/KreitnerL/jobboard/releases/download/v0.13.0/install.sh | sh
 ```
 
 **Installed the extension from the VS Code Marketplace?** It works at once, with its own `jobrun` in VS Code's
@@ -41,7 +41,7 @@ node or job there to copy an sbatch header or srun command for it.
 ## Install / Update
 
 jobboard has three parts: the **`jobrun` command**, the **VS Code extension** (the Job Board) and the **skill**
-that teaches your coding agents to use `jobrun`. The installer at the top installs version 0.12.0, the version of this extension, so that the command and the
+that teaches your coding agents to use `jobrun`. The installer at the top installs version 0.13.0, the version of this extension, so that the command and the
 skill match it. The installer starts the setup wizard (`jobrun setup`), which offers three steps, each of which you can skip:
 
 1. **The `jobrun` command:** copied to `~/.local/share/jobboard/` and linked as `~/.local/bin/jobrun`. If that
@@ -78,7 +78,7 @@ Requires Linux and Python 3.9 or newer; nothing else.
 
 ```bash
 (cd vscode && npx @vscode/vsce package -o jobboard.vsix) && ./install.sh --link   # install or update from this clone
-python -m pytest -q tests
+python -m pytest -q -n 8 tests                                                      # about 30 s; needs pytest-xdist
 ```
 
 The first line builds the extension from this clone and installs it with the clone's skill; with `--link`, the
