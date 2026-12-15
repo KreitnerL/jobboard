@@ -17,9 +17,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: pip install pytest pytest-xdist
-      # the tests mostly wait for jobs: parallel even on few cores; the ones that measure CPU use run alone after
-      - run: python -m pytest -q -n 8 -m "not serial" tests && python -m pytest -q -m serial tests
+      - run: pip install pytest
+      # one after another: in parallel on the runners' few cores, tests that time processes fail now and then
+      - run: python -m pytest -q tests
 
   extension:
     runs-on: ubuntu-latest
