@@ -1170,9 +1170,9 @@ def test_wait_any_reports_a_worker_removed_before_its_end_was_seen(jobrun):
     jobrun("run", "--pool", "del", "--name", "short", "--", "sleep 3")
     jobrun("run", "--pool", "del", "--name", "long", "--", "sleep 300")
     env = dict(os.environ, JOBRUN_HOME=str(jobrun.home))
-    waiter = subprocess.Popen([sys.executable, str(JOBRUN), "wait", "--any", "del", "--interval", "30"], env=env,
+    waiter = subprocess.Popen([sys.executable, str(JOBRUN), "wait", "--any", "del", "--interval", "12"], env=env,
                               stdout=subprocess.PIPE, text=True)
-    time.sleep(2)  # the wait has taken its baseline and sleeps 30 s
+    time.sleep(2)  # the wait has taken its baseline and sleeps 12 s, past the removal below
     wait_for(jobrun, "short", "done")
     jobrun("rm", "short")
     out, _ = waiter.communicate(timeout=60)
