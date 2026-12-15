@@ -1839,7 +1839,7 @@ def _tree_usage(table: dict, children: dict, root: int) -> tuple[int, int, list[
 # also reports what it uses, measured locally, since work started there outside Slurm reserves nothing.
 
 CLUSTER_TTL_S = float(os.environ.get("JOBRUN_CLUSTER_TTL_S", 10))
-NODE_UP_STATES = ("idle", "mixed", "allocated", "completing", "planned")  # sinfo base states that take new jobs
+NODE_UP_STATES = ("idle", "mixed", "allocated", "planned")  # sinfo base states that take new jobs
 HOLDS_RESOURCES = "R,CG,CF,S"  # squeue states whose jobs occupy their nodes
 
 
@@ -1852,8 +1852,10 @@ def _slurm_limit(value: str) -> float | None:
 
 
 def _node_available(state: str) -> bool:
-    """Whether a node takes new jobs: a working base state, and not '*' (not responding)."""
-    return "*" not in state and state.rstrip("*~#!%$@^-+").split("+")[0] in NODE_UP_STATES
+    """Whether a node takes new jobs: a working base state, not '*' (not responding), and not completing (still
+    releasing a job that ended; a node that hangs there takes nothing new)."""
+    base = state.rstrip("*~#!%$@^-+").split("+")
+    return "*" not in state and base[0] in NODE_UP_STATES and "completing" not in base
 
 
 def _gpus_held() -> set[int]:
@@ -2026,7 +2028,9 @@ def _cluster_slurm() -> dict:
                "started": None if pending else _slurm_time(start),
                "ends": None if pending else _slurm_time(end),
                "expected_start": _slurm_time(start) if pending else None,
-               "reason": None if reason in ("", "None") else reason}
+               "reason": None if reason in ("", "None") else reason,
+               # ended, but its node has not released it yet; Slurm no longer counts it as allocated once released
+               "completing": state == "COMPLETING"}
         for host in hosts:
             if host in nodes:
                 nodes[host]["pending" if pending else "jobs"].append(job)
@@ -3265,7 +3269,7 @@ def cmd_cluster(args) -> int:
         for node in nodes:
             gpus = (f"GPU {pair(node, 'gpus', lambda v: f'{v:g}')} {','.join(node['gpu_types'])}".rstrip()
                     if node.get("gpus") else "")
-            jobs = len(node["jobs"])
+            jobs = sum(not j.get("completing") for j in node["jobs"])
             access = ("  no access" if not node.get("access", True)
                       else f"  -A {' / '.join(node['accounts'])}" if node.get("accounts") else "")
             print(f"  {node['name'] + (' *' if node.get('local') else ''):<16} {node['state']:<12} "
@@ -3276,7 +3280,12 @@ def cmd_cluster(args) -> int:
                 continue
             for gpu in node.get("gpu_list") or []:
                 print(f"      {fmt_gpu(gpu)}")
-            for job in sorted(node["jobs"], key=lambda j: j["ends"] or float("inf")):
+            for job in sorted(node["jobs"], key=lambda j: (j.get("completing", False), j["ends"] or float("inf"))):
+                if job.get("completing"):
+                    since = f" since {fmt_clock(job['ends'])}" if job.get("ends") else ""
+                    print(f"      {job['slurm_id']:<10} {job['user']:<12} {job['name'][:28]:<28} stopping{since}: "
+                          "ended, the node still releases it (COMPLETING)")
+                    continue
                 ends = f"ends {fmt_clock(job['ends'])}" if job.get("ends") else ""
                 print(f"      {job['slurm_id']:<10} {job['user']:<12} {job['name'][:28]:<28} {job['cpus']:>4g} CPU "
                       f"{fmt_bytes(job['mem']):>5}  {job['gpus']:g} GPU  limit {job['time_limit']:<11} {ends}")

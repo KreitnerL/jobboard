@@ -1438,6 +1438,11 @@ function lightIcon(state, size) {
   return { light: file('light'), dark: file('dark') };
 }
 
+// A node still releasing a job that ended (Slurm state COMPLETING, also as a flag: idle+completing).
+function completing(node) {
+  return /(^|\+)completing/.test(node.state || '');
+}
+
 // What Slurm says a node holds of a resource: its allocation; on this machine the larger of that and what it uses,
 // since work started there outside Slurm reserves nothing.
 function held(node, key) {
@@ -1514,9 +1519,10 @@ function nodeEntries(node) {
     const own = runs.filter(r => r.slurm_id != null && String(r.slurm_id) === String(job.slurm_id));
     for (const r of own) placed.add(r.id);
     const run = own.find(r => r.kind === 'slurm') || null;
-    return { key: `slurm:${job.slurm_id}`, slurm: job, run, inner: own.filter(r => r !== run), mine: job.mine || own.length > 0 };
+    return { key: `slurm:${job.slurm_id}`, slurm: job, run, inner: own.filter(r => r !== run), mine: job.mine || own.length > 0,
+      stopping: Boolean(job.completing) || job.state === 'COMPLETING' };
   });
-  entries.sort((a, b) => (a.slurm.ends || Infinity) - (b.slurm.ends || Infinity));
+  entries.sort((a, b) => a.stopping - b.stopping || (a.slurm.ends || Infinity) - (b.slurm.ends || Infinity));
   for (const r of runs) if (!placed.has(r.id)) entries.push({ key: `run:${r.id}`, slurm: null, run: r, inner: [], mine: true });
   return entries;
 }
@@ -1530,8 +1536,10 @@ function measuredOf(entry) {
   return { cpu: sum('cpu'), mem: sum('mem'), vram: sum('vram'), gpu_util: sum('gpu_util'), gpus: [...new Set(inner.flatMap(r => r.gpus || []))] };
 }
 
-// Whether an entry holds a resource: it reserved some, or uses some by jobrun's measurement.
+// Whether an entry holds a resource: it reserved some, or uses some by jobrun's measurement. A stopping Slurm job
+// (ended, its node still releasing it) counts as holding nothing: Slurm counts its allocation free once released.
 function holds(entry, key) {
+  if (entry.stopping) return false;
   const m = measuredOf(entry);
   return reservedOf(entry, key) > 0 || Boolean(m && (key === 'cpus' ? m.cpu : key === 'mem' ? m.mem : m.vram || m.gpu_util));
 }
@@ -1546,6 +1554,7 @@ function reservedOf(entry, key) {
 // An entry's amount of CPU or RAM as text: "used/reserved" for what jobrun measures (only "used" without a budget,
 // which the tooltip says), else the allocation.
 function amountText(entry, key) {
+  if (entry.stopping) return '';
   const fmt = key === 'mem' ? bytes : cores;
   const reserved = reservedOf(entry, key);
   const m = measuredOf(entry);
@@ -1556,6 +1565,7 @@ function amountText(entry, key) {
 }
 
 function gpuText(entry) {
+  if (entry.stopping) return '';
   const m = measuredOf(entry);
   const reserved = reservedOf(entry, 'gpus');
   return [reserved ? `${cores(reserved)} GPU` : '', m && m.vram ? `VRAM ${bytes(m.vram)}` : '',
@@ -1569,14 +1579,17 @@ function entryName(entry) {
 function entryTooltip(entry, node) {
   const job = entry.slurm;
   const share = job && job.nodes > 1 ? ` (its share on this node; ${job.nodes} nodes in total)` : '';
-  const slurm = job ? `${job.name} (slurm ${job.slurm_id}) — ${job.state.toLowerCase()}\nuser: ${job.user}\npartition: ${job.partition}\n` +
-    `allocated: ${allocText(job)}${share}\ntime limit: ${job.time_limit}` +
-    (job.started ? `\nstarted: ${new Date(job.started * 1000).toLocaleString()}` : '') +
-    (job.ends ? `\nends at the latest: ${new Date(job.ends * 1000).toLocaleString()}` : '') : '';
+  const when = seconds => new Date(seconds * 1000).toLocaleString();
+  const slurm = job ? `${job.name} (slurm ${job.slurm_id}) — ${entry.stopping ? 'stopping' : job.state.toLowerCase()}\nuser: ${job.user}\npartition: ${job.partition}\n` +
+    `${entry.stopping ? 'had' : 'allocated'}: ${allocText(job)}${share}\ntime limit: ${job.time_limit}` +
+    (job.started ? `\nstarted: ${when(job.started)}` : '') +
+    (job.ends ? `\n${entry.stopping ? 'ended' : 'ends at the latest'}: ${when(job.ends)}` : '') : '';
+  const stopping = entry.stopping ? 'Slurm has ended this job, but the node has not released it yet (COMPLETING). Once released, ' +
+    'Slurm no longer counts its allocation as taken. A node that takes long to release a job may need an administrator.' : '';
   const run = entry.run ? jobTooltip(entry.run) : '';
   const inner = entry.inner.length ? `jobrun jobs inside: ${entry.inner.map(r => r.name).join(', ')}` : '';
   const how = entry.mine && (entry.run || entry.inner.length) ? 'Amounts: used/reserved.' : job ? 'Amounts: allocated by Slurm.' : '';
-  return [slurm, run, inner, how].filter(Boolean).join('\n\n') || node.name;
+  return [slurm, stopping, run, inner, entry.stopping ? '' : how].filter(Boolean).join('\n\n') || node.name;
 }
 
 function entryItem(entry, node, idPrefix) {
@@ -1585,8 +1598,9 @@ function entryItem(entry, node, idPrefix) {
     entry.inner.length ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.None);
   item.id = `${idPrefix}:${entry.key}`;
   item.tooltip = entryTooltip(entry, node);
-  item.iconPath = entry.run ? runningIcon(entry.run)
-    : new vscode.ThemeIcon(entry.mine ? 'account' : 'person', entry.mine ? new vscode.ThemeColor('charts.blue') : undefined);
+  item.iconPath = entry.stopping ? new vscode.ThemeIcon(ICONS.stopping[0], new vscode.ThemeColor(ICONS.stopping[1]))
+    : entry.run ? runningIcon(entry.run)
+      : new vscode.ThemeIcon(entry.mine ? 'account' : 'person', entry.mine ? new vscode.ThemeColor('charts.blue') : undefined);
   if (entry.slurm) {
     item.clusterJob = entry.slurm;
     item.contextValue = 'cluster-job';
@@ -1865,11 +1879,15 @@ class ResourcesProvider {
   // The node row: with resource rows below it (jobboard.resourcesNodeDetails = resources), only the jobs and the
   // state; otherwise also each resource, taken / total with its traffic light.
   nodeCells(node) {
-    const entries = nodeEntries(node);
+    const all = nodeEntries(node);
+    const entries = all.filter(e => !e.stopping);
+    const stopping = all.length - entries.length;
     const mine = entries.filter(e => e.mine).length;
     const counts = [entries.length ? `${entries.length} job${entries.length === 1 ? '' : 's'}${mine && mine < entries.length ? ` (${mine} yours)` : ''}` : '',
+      stopping ? `${stopping} stopping` : '',
       (node.pending || []).length ? `${node.pending.length} queued` : ''].filter(Boolean).join(' · ');
-    const notes = [node.local ? 'this machine' : '', node.usable ? '' : '🔒 no access', node.available ? '' : `⛔ ${node.state}`]
+    const notes = [node.local ? 'this machine' : '', node.usable ? '' : '🔒 no access',
+      node.available ? '' : completing(node) ? '⏳ completing' : `⛔ ${node.state}`]
       .filter(Boolean).join(' · ');
     if (nodeDetails() !== 'jobs') return [[notes, counts].filter(Boolean).join(' · ')];
     const f = nodeFractions(node);
@@ -1898,9 +1916,15 @@ class ResourcesProvider {
     // large: the node's light stands above its resources' small ones
     // a node you cannot use keeps its load color, as a lock instead of a disc
     item.iconPath = node.available ? lightIcon(light(iconFraction(f, config().get('resourcesIcon')))[1], node.usable ? 'large' : 'lock')
-      : node.usable ? new vscode.ThemeIcon('circle-slash', new vscode.ThemeColor('disabledForeground')) : lightIcon('grey', 'lock');
+      : completing(node) ? new vscode.ThemeIcon(ICONS.stopping[0], new vscode.ThemeColor(ICONS.stopping[1]))
+        : node.usable ? new vscode.ThemeIcon('circle-slash', new vscode.ThemeColor('disabledForeground')) : lightIcon('grey', 'lock');
     const md = new vscode.MarkdownString();
     md.appendMarkdown(`**${node.name}**${node.local ? ' (this machine)' : ''} — ${node.state}${node.available ? '' : ', takes no new jobs'}\n\n`);
+    if (completing(node)) {
+      md.appendMarkdown('*Completing: the node is still releasing a job that ended (Slurm state COMPLETING; such jobs are ' +
+        'listed under Stopping). Until it is done it counts as taking no new jobs. A node that stays completing for long ' +
+        'may need an administrator.*\n\n');
+    }
     if (node.partitions.length) md.appendMarkdown(`partitions: \`${node.partitions.join(', ')}\`  \n`);
     for (const p of node.accessParts || []) {
       const why = p.overridden ? `${p.usable ? 'usable' : 'no access'} (jobboard.clusterPartitionAccess)` : p.why || (p.usable ? 'open' : 'no access');
@@ -1987,6 +2011,17 @@ class ResourcesProvider {
       item.owner = node;
       items.push(item);
     }
+    const stopping = entries.filter(e => e.stopping);
+    if (stopping.length) {
+      const item = new vscode.TreeItem('Stopping', vscode.TreeItemCollapsibleState.Collapsed);
+      item.id = `${id}:stopping`;
+      item.owner = node;
+      item.resource = 'stopping';
+      item.tooltip = 'Slurm jobs that ended but that the node has not released yet (COMPLETING). They hold nothing that Slurm counts.';
+      item.iconPath = new vscode.ThemeIcon(ICONS.stopping[0], new vscode.ThemeColor(ICONS.stopping[1]));
+      item.description = `${stopping.length} job${stopping.length === 1 ? '' : 's'}`;
+      items.push(item);
+    }
     if ((node.pending || []).length) {
       const item = new vscode.TreeItem('Queued', vscode.TreeItemCollapsibleState.Collapsed);
       item.id = `${id}:queued`;
@@ -1995,9 +2030,9 @@ class ResourcesProvider {
       item.tooltip = 'Queued jobs the scheduler plans to start on this node, with its estimated start.';
       item.iconPath = new vscode.ThemeIcon('clock', new vscode.ThemeColor('charts.yellow'));
       item.description = `${node.pending.length} job${node.pending.length === 1 ? '' : 's'}`;
-      return [...alignLabels(items), item];  // the bars of CPU, RAM and GPU start in one column
+      return [...alignLabels(items.filter(i => i.resource !== 'stopping')), ...items.filter(i => i.resource === 'stopping'), item];  // the bars of CPU, RAM and GPU start in one column
     }
-    return alignLabels(items);
+    return [...alignLabels(items.filter(i => i.resource !== 'stopping')), ...items.filter(i => i.resource === 'stopping')];
   }
 
   // Jobs on a node, aligned in columns: running ones ending first, then jobrun's jobs outside Slurm, then queued ones
@@ -2007,7 +2042,8 @@ class ResourcesProvider {
     const id = `cluster-node:${node.name}:${resource || 'all'}`;
     const gpuIndex = resource && resource.startsWith('gpu') && resource !== 'gpus' ? Number(resource.slice(3)) : null;
     let entries = resource === 'queued' ? [] : nodeEntries(node);
-    if (gpuIndex != null) entries = entries.filter(e => (measuredOf(e) || {}).gpus && measuredOf(e).gpus.includes(gpuIndex));
+    if (resource === 'stopping') entries = entries.filter(e => e.stopping);
+    else if (gpuIndex != null) entries = entries.filter(e => (measuredOf(e) || {}).gpus && measuredOf(e).gpus.includes(gpuIndex));
     else if (resource) entries = entries.filter(e => holds(e, resource));
     const queued = resource && resource !== 'queued' ? [] : [...(node.pending || [])]
       .sort((a, b) => (a.expected_start || Infinity) - (b.expected_start || Infinity));
@@ -2025,7 +2061,10 @@ class ResourcesProvider {
     for (const e of entries) {
       items.push(entryItem(e, node, id));
       const user = e.mine ? 'you' : e.slurm.user;
-      if (gpuIndex != null || resource === 'gpus') rows.push([user, gpuText(e)]);
+      const since = e.stopping && e.slurm.ends ? `since ${clock(e.slurm.ends)}` : '';
+      if (resource === 'stopping') rows.push([user, ['stopping', since].filter(Boolean).join(' ')]);
+      else if (e.stopping) rows.push([user, '', '', '', '', '', 'stopping', since]);
+      else if (gpuIndex != null || resource === 'gpus') rows.push([user, gpuText(e)]);
       else if (resource) rows.push([user, ...share(e, resource)]);
       else {
         rows.push([user, right(amountText(e, 'cpus')), 'CPU', right(amountText(e, 'mem')), 'RAM', gpuText(e),
@@ -2054,7 +2093,7 @@ class ResourcesProvider {
     // what runs outside jobrun on a node it measures (other users, others' Slurm jobs, the system), else this
     // machine's use as a whole
     const other = node.res && node.res.other;
-    if (other && resource !== 'queued' && resource !== 'gpus') {
+    if (other && !['queued', 'stopping', 'gpus'].includes(resource)) {
       const vram = other.vram != null ? `VRAM ${bytes(other.vram)}` : '';
       items.push(plainItem(`${id}:other`, 'other processes', '',
         'Everything not started through jobrun: other users, Slurm jobs of others, the system.', 'person'));

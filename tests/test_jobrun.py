@@ -1291,9 +1291,10 @@ def test_cluster_adds_this_machine_when_it_is_no_slurm_node(tmp_path, monkeypatc
 
 def test_node_availability_from_sinfo_state():
     available = jobrun_module._node_available
-    assert available("idle") and available("mixed-") and available("allocated") and available("completing")
+    assert available("idle") and available("mixed-") and available("allocated")
     assert not available("drained*") and not available("draining") and not available("down*")
-    assert not available("completing*")  # '*': not responding
+    # completing: still releasing a job that ended; it takes no new job until done
+    assert not available("completing") and not available("idle+completing") and not available("mixed+completing")
 
 
 def test_queued_slurm_job_shows_expected_start(tmp_path, monkeypatch):
