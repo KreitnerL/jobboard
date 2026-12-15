@@ -51,7 +51,10 @@ registered, its progress bar shows, and a watch is armed.**
      | one `saved <file>` line per output | `--count-regex '^saved ' --total N` |
 
    - Code you write yourself (a shell loop, a one-off script): print `JOBRUN_PROGRESS $i/$n` in its loop (at most
-     every ~10 s in fast loops). For a program the user runs repeatedly, propose adding the line to it.
+     every ~10 s in fast loops), and `JOBRUN_PROGRESS 0/$n` before it. For a program the user runs repeatedly,
+     propose adding the line to it.
+   - Whenever you know the total at launch, pass `--total N` too, whatever reads the progress: the bar then shows
+     `0/N` from the start instead of appearing only with the first finished unit.
    - Progress written to another file: `run --progress-file FILE`. Slurm (tqdm writes to stderr):
      `sbatch --log '/path/%x-%j.err'`.
 

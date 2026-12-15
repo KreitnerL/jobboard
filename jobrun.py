@@ -3834,7 +3834,8 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--log", help="log file (run: where output goes; track: what to parse)")
         p.add_argument("--progress-regex", help="regex with groups done/total (named or 1, 2) for the log")
         p.add_argument("--count-regex", help="progress = number of log lines matching this regex")
-        p.add_argument("--total", type=int, help="total for --count-regex or a done-only --progress-regex")
+        p.add_argument("--total", type=int, help="the number of units: the bar shows 0/N from the start; needed for "
+                       "--count-regex and a done-only --progress-regex")
         p.add_argument("--group", help="group name; the dashboard sums progress over a group's jobs")
         p.add_argument("--stages", help="planned stage names, comma-separated (shown before they are reached)")
         p.add_argument("--stage-at", action="append", metavar="NAME=REGEX",
