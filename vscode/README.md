@@ -41,8 +41,16 @@ node or job there to copy an sbatch header or srun command for it.
 ## Install / Update
 
 jobboard has three parts: the **`jobrun` command**, the **VS Code extension** (the Job Board) and the **skill**
-that teaches your coding agents to use `jobrun`. The installer at the top installs version 0.13.0, the version of this extension, so that the command and the
-skill match it. The installer starts the setup wizard (`jobrun setup`), which offers three steps, each of which you can skip:
+that teaches your coding agents to use `jobrun`. The installer at the top installs version 0.13.0, the version of this
+README, so that the command, the extension and the skill match it. For the newest release, or another one, take the
+installer of that release:
+
+```bash
+curl -fsSL https://github.com/KreitnerL/jobboard/releases/latest/download/install.sh | sh   # the newest
+curl -fsSL https://github.com/KreitnerL/jobboard/releases/download/vX.Y.Z/install.sh | sh   # version X.Y.Z
+```
+
+The installer starts the setup wizard (`jobrun setup`), which offers three steps, each of which you can skip:
 
 1. **The `jobrun` command:** copied to `~/.local/share/jobboard/` and linked as `~/.local/bin/jobrun`. If that
    folder is not on your `PATH`, it offers to add it to your shell's rc file.

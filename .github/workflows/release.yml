@@ -28,9 +28,7 @@ jobs:
       - run: pip install pytest && python -m pytest -q tests
       - run: cd vscode && npx --yes @vscode/vsce package -o jobboard.vsix
       - name: The release's install.sh installs this release
-        run: |
-          sed -i "s/JOBBOARD_REF:-main}/JOBBOARD_REF:-$GITHUB_REF_NAME}/" install.sh
-          grep -q "JOBBOARD_REF:-$GITHUB_REF_NAME}" install.sh
+        run: grep -q "JOBBOARD_REF:-$GITHUB_REF_NAME}" install.sh
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}

@@ -14,7 +14,7 @@ registered, its progress bar shows, and a watch is armed.**
 1. Run every command expected to take more than ~2 minutes through `jobrun run`, submit Slurm jobs with
    `jobrun sbatch`, adopt running ones with `jobrun track` (`jobrun untracked` lists your Slurm jobs that are not on
    the board). If `jobrun` is not installed, tell the user the job runs unmonitored and point to
-   `curl -fsSL https://github.com/KreitnerL/jobboard/releases/latest/download/install.sh | sh`.
+   `curl -fsSL https://github.com/KreitnerL/jobboard/releases/download/v0.13.0/install.sh | sh`.
 2. One job per independently running process, each with a short, specific `--name` (variant, dataset, N).
 3. `--group` only jobs launched together as **one batch of the same kind**: variants of one sweep, seeds or folds of
    one config, the configs of one ablation table. A group is one dashboard row (summed progress, the ETA of its

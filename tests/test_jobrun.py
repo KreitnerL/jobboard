@@ -828,6 +828,25 @@ def test_versions_agree():
     assert jobrun_module.VERSION == pyproject == extension == plugin
 
 
+def test_installer_links_name_this_version():
+    """The installer named in the files of a release installs that release, also once newer ones exist: every link to
+    a release's install.sh, and install.sh's default ref, name VERSION (a version bump updates them)."""
+    import re as _re
+    root = Path(__file__).resolve().parents[1]
+    tag = f"v{jobrun_module.VERSION}"
+    files = ["README.md", "install.sh", "skills/jobrun/SKILL.md"]
+    for name in files:
+        text = (root / name).read_text()
+        named = set(_re.findall(r"releases/download/(v[\d.]+)/install\.sh", text))
+        assert named <= {tag}, f"{name} links the installer of {sorted(named - {tag})}, not {tag}"
+    readme = (root / "README.md").read_text()
+    top = readme[:readme.index("## ")]
+    assert f"releases/download/{tag}/install.sh" in top  # the install command under the summary
+    assert f"JOBBOARD_REF:-{tag}}}" in (root / "install.sh").read_text()
+    skill = (root / "skills/jobrun/SKILL.md").read_text()
+    assert f"releases/download/{tag}/install.sh" in skill
+
+
 def test_skill_is_where_every_channel_expects_it():
     """One SKILL.md for jobrun setup, the Claude Code plugin (repo root), `npx skills add` and the extension bundle."""
     root = Path(__file__).resolve().parents[1]
