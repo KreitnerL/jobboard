@@ -735,6 +735,7 @@ def test_slurm_value_parsers():
     assert (tres["cpu"], tres["mem"], tres["gres/gpu"]) == ("8", "48G", "1")
 
 
+@pytest.mark.serial  # measures CPU use: other tests running at the same time take some
 def test_res_attributes_cpu_and_memory_to_the_job(jobrun, monkeypatch):
     monkeypatch.setenv("JOBRUN_RES_MIN_S", "0")
     spin = f"{sys.executable} -c 'while True: pass'"

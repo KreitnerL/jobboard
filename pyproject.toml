@@ -24,3 +24,7 @@ jobrun = "jobrun:main"
 
 [tool.setuptools]
 py-modules = ["jobrun"]
+
+[tool.pytest.ini_options]
+# tests that need the CPUs to themselves; run them after the others: pytest -n 8 -m "not serial"; pytest -m serial
+markers = ["serial: measures CPU use, so it runs alone, not in parallel with other tests"]

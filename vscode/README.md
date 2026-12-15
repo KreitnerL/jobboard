@@ -78,7 +78,7 @@ Requires Linux and Python 3.9 or newer; nothing else.
 
 ```bash
 (cd vscode && npx @vscode/vsce package -o jobboard.vsix) && ./install.sh --link   # install or update from this clone
-python -m pytest -q -n 8 tests                                                      # about 30 s; needs pytest-xdist
+python -m pytest -q -n 8 -m "not serial" tests && python -m pytest -q -m serial tests  # about 30 s; needs pytest-xdist
 ```
 
 The first line builds the extension from this clone and installs it with the clone's skill; with `--link`, the
