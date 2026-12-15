@@ -1,7 +1,7 @@
 #!/bin/sh
 # jobboard installer.
 #
-#   curl -fsSL https://github.com/KreitnerL/jobboard/releases/download/v0.13.0/install.sh | sh
+#   curl -fsSL https://github.com/KreitnerL/jobboard/releases/download/v0.13.1/install.sh | sh
 #   curl -fsSL .../install.sh | sh -s -- --yes --agents claude,codex     # no questions
 #   ./install.sh                                                         # from a clone
 #
@@ -18,7 +18,7 @@ here=$(cd "$(dirname "$0")" 2>/dev/null && pwd || true)
 if [ -n "$here" ] && [ -f "$here/jobrun.py" ] && [ -d "$here/skills/jobrun" ]; then
     src=$here  # a clone or an unpacked release
 else
-    ref=${JOBBOARD_REF:-v0.13.0}
+    ref=${JOBBOARD_REF:-v0.13.1}
     src=$(mktemp -d)
     trap 'rm -rf "$src"' EXIT
     echo "Downloading jobboard ($ref) ..."
