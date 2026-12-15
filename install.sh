@@ -1,13 +1,14 @@
 #!/bin/sh
 # jobboard installer.
 #
-#   curl -fsSL https://raw.githubusercontent.com/KreitnerL/jobboard/main/install.sh | sh
+#   curl -fsSL https://github.com/KreitnerL/jobboard/releases/latest/download/install.sh | sh
 #   curl -fsSL .../install.sh | sh -s -- --yes --agents claude,codex     # no questions
 #   ./install.sh                                                         # from a clone
 #
 # Fetches jobboard (unless run from a clone) and starts `jobrun setup`, which asks what to install: the `jobrun`
 # command, the VS Code extension, and the skill for your coding agents. `jobrun uninstall` removes all of it.
-# Environment: JOBBOARD_REF (branch or tag to install, default main).
+# Environment: JOBBOARD_REF (branch or tag to install). The default is main here; the copy published with a release
+# (.github/workflows/release.yml) defaults to that release's tag, so its installer installs that version.
 set -eu
 
 command -v python3 >/dev/null 2>&1 || { echo "jobboard needs python3 (3.9 or newer)." >&2; exit 1; }

@@ -25,8 +25,12 @@ jobs:
         run: |
           version=$(python -c "import jobrun; print(jobrun.VERSION)")
           test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != v$version"; exit 1; }
-      - run: pip install pytest && python -m pytest -q tests
+      - run: pip install pytest pytest-xdist && python -m pytest -q -n 8 tests
       - run: cd vscode && npx --yes @vscode/vsce package -o jobboard.vsix
+      - name: The release's install.sh installs this release
+        run: |
+          sed -i "s/JOBBOARD_REF:-main}/JOBBOARD_REF:-$GITHUB_REF_NAME}/" install.sh
+          grep -q "JOBBOARD_REF:-$GITHUB_REF_NAME}" install.sh
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}

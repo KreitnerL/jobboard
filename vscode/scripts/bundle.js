@@ -27,14 +27,11 @@ let readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8')
 // the VS Code settings table: `finishedDays` -> `jobboard.finishedDays`
 readme = readme.replace(/(\| Setting \| Default \|[^\n]*\n\|[^\n]*\n)((?:\|[^\n]*\n)+)/, (m, head, rows) =>
   head + rows.replace(/^\| ([^|]+)\|/gm, (row, cell) => `| ${cell.replace(/`(\w+)`/g, '`jobboard.$1`')}|`));
-readme = readme.replace(/\n## Install \/ Update\n/, `
-> **Installed the extension on its own?** It brings its own \`jobrun\`, ready in VS Code's terminals. Click **Set Up
-> Terminal and Agents** in the empty Jobs view (or run **Job Board: Set Up jobrun for Terminal and Agents** from the
-> Command Palette) to use \`jobrun\` in every terminal and give your coding agents the skill. **Run Demo Jobs** there
-> shows the board in action.
-
-## Install / Update
-`);
+// the installer of the extension's own release, so that the CLI and the skill match the extension
+const { version } = require('../package.json');
+readme = readme.split(`${REPO}/releases/latest/download/install.sh`).join(`${REPO}/releases/download/v${version}/install.sh`)
+  .replace(/The installer at the top installs the latest release\. To install a\ngiven version[\s\S]*?```\n\n/,
+    `The installer at the top installs version ${version}, the version of this extension, so that the command and the\nskill match it. `);
 fs.writeFileSync(path.join(__dirname, '..', 'README.md'),
   '<!-- Generated from ../README.md by scripts/bundle.js when the extension is packaged; edit that file. -->\n' + readme);
 console.log('wrote README.md for the extension page');

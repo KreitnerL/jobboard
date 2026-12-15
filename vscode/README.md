@@ -5,7 +5,16 @@ agent and on any node of your cluster, with progress, ETA and resource use.**
 
 jobboard is a **VS Code extension** (the Job Board) with two companions: the **`jobrun` command-line tool**,
 which starts and tracks the jobs, and a **skill for coding agents** (Claude Code, Codex, Cursor, Copilot, ...), so
-the jobs they start show up on the board too. One installer sets up all three ([Install](#install--update)).
+the jobs they start show up on the board too. One installer sets up all three, and asks about each:
+
+```bash
+curl -fsSL https://github.com/KreitnerL/jobboard/releases/download/v0.12.0/install.sh | sh
+```
+
+**Installed the extension from the VS Code Marketplace?** It works at once, with its own `jobrun` in VS Code's
+terminals. Click **Set Up Terminal and Agents** in the empty Jobs view (or run **Job Board: Set Up jobrun for Terminal
+and Agents** from the Command Palette) to use `jobrun` in every terminal and give your coding agents the skill, both in
+the extension's version. More in [Install / Update](#install--update).
 
 The board has two panels: **Jobs** lists the jobs with their progress, logs and problems; **Resources** shows every
 node of your Slurm cluster and this machine (or, with the person button, only the nodes that run your jobs): what is
@@ -29,21 +38,11 @@ node or job there to copy an sbatch header or srun command for it.
   written in plain JavaScript.
 - **Agent-friendly.** Comes with a skill, so Claude Code, Codex, Cursor or Copilot register every job they start.
 
-> **Installed the extension on its own?** It brings its own `jobrun`, ready in VS Code's terminals. Click **Set Up
-> Terminal and Agents** in the empty Jobs view (or run **Job Board: Set Up jobrun for Terminal and Agents** from the
-> Command Palette) to use `jobrun` in every terminal and give your coding agents the skill. **Run Demo Jobs** there
-> shows the board in action.
-
 ## Install / Update
 
 jobboard has three parts: the **`jobrun` command**, the **VS Code extension** (the Job Board) and the **skill**
-that teaches your coding agents to use `jobrun`. One command installs all three and asks about each:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/KreitnerL/jobboard/main/install.sh | sh
-```
-
-The setup wizard (`jobrun setup`) offers three steps, each of which you can skip:
+that teaches your coding agents to use `jobrun`. The installer at the top installs version 0.12.0, the version of this extension, so that the command and the
+skill match it. The installer starts the setup wizard (`jobrun setup`), which offers three steps, each of which you can skip:
 
 1. **The `jobrun` command:** copied to `~/.local/share/jobboard/` and linked as `~/.local/bin/jobrun`. If that
    folder is not on your `PATH`, it offers to add it to your shell's rc file.
@@ -70,8 +69,8 @@ The setup wizard (`jobrun setup`) offers three steps, each of which you can skip
 Setup never overwrites files it did not create: an existing skill, command or instruction that mentions jobrun is
 left alone.
 
-**To update**, run the same command again: it fetches the latest version and replaces the command, the extension
-and the skills it installed before. Run it again also to add what you skipped.
+**To update**, run the installer again: it fetches the latest release (or the one you name) and replaces the
+command, the extension and the skills it installed before. Run it again also to add what you skipped.
 
 Requires Linux and Python 3.9 or newer; nothing else.
 
