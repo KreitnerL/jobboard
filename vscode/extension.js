@@ -370,6 +370,116 @@ class TreeEvents {
   }
 }
 
+// ---------------------------------------------------------------- stable rows
+// VS Code closes a row's tooltip when it redraws that row or a row above it, so a full redraw at every refresh closes
+// any tooltip the user is reading. VS Code asks for a row's tooltip when the mouse rests on it (resolveTreeItem, which
+// is why rows reach VS Code without one): for HOVER_HOLD_MS from then, a refresh redraws every row except that one and
+// the rows above it; a refresh in that time redraws the whole view when it ends. A row added, removed or moved next to
+// a held row needs a redraw of the row above it, so then the whole view is redrawn at once and the tooltip closes.
+// Without a hold every refresh redraws the whole view.
+// To redraw single rows, VS Code needs the same objects it was given, so rows with the same place keep their object.
+const HOVER_HOLD_MS = 30 * 1000;
+const KEY_SEP = '\u0001';  // a row's key: the ids of the rows above it and its own, each after KEY_SEP; '' is the top
+
+// Give a kept row the fields of its new version, including the data it refers to (job, node, ...).
+function assignRow(row, fresh) {
+  for (const key of Object.keys(row)) if (!(key in fresh)) delete row[key];
+  Object.assign(row, fresh);
+}
+
+class StableRows {
+  // build(element, fromUpdate): the new rows below element (undefined: the top rows); emitter: the view's tree events;
+  // redrawAll(): a full redraw of the view
+  constructor(build, emitter, redrawAll) {
+    Object.assign(this, { build, emitter, redrawAll, rows: new Map(), keys: new WeakMap(), below: new Map(), held: new Map(), timer: null });
+  }
+
+  // getChildren: the new rows, as the objects VS Code already has where their place matches
+  children(element) {
+    const parent = element ? this.keys.get(element) : '';
+    if (parent === undefined) return this.build(element, false);  // a row this cache does not know
+    const out = this.build(element, false).map(fresh => {
+      if (!fresh.id) return fresh;
+      const key = `${parent}${KEY_SEP}${fresh.id}`;
+      const row = this.rows.get(key);
+      if (!row) {
+        this.rows.set(key, fresh);
+        this.keys.set(fresh, key);
+        return fresh;
+      }
+      if (row !== fresh) assignRow(row, fresh);
+      return row;
+    });
+    this.below.set(parent, out.map(row => this.keys.get(row)).filter(Boolean));
+    return out;
+  }
+
+  // getTreeItem: the row without its tooltip, so that VS Code asks for it on hover (resolveTreeItem)
+  treeItem(element) {
+    if (!element.tooltip) return element;
+    const item = Object.assign(Object.create(Object.getPrototypeOf(element)), element);
+    delete item.tooltip;
+    return item;
+  }
+
+  // resolveTreeItem: the mouse rests on this row
+  hover(item, element) {
+    const key = this.keys.get(element);
+    if (key) this.held.set(key, Date.now() + HOVER_HOLD_MS);
+    item.tooltip = element.tooltip;
+    return item;
+  }
+
+  // the rows held now (expired holds are dropped)
+  holding() {
+    const now = Date.now();
+    for (const [key, until] of this.held) if (until <= now) this.held.delete(key);
+    return [...this.held.keys()];
+  }
+
+  // A refresh: the whole view, or while a row is held every row but it and the rows above it. When the rows next to
+  // a held row change (one is added, removed or reordered), the view is redrawn whole: a row that moved out of the
+  // held part would otherwise show twice. A held row that missed an update is redrawn when its hold ends.
+  update() {
+    clearTimeout(this.timer);
+    const held = this.holding();
+    if (!held.length || !this.below.has('')) return this.redrawAll();
+    const kept = new Set(['']);  // the held rows and the rows above them
+    for (const key of held) {
+      for (let at = key.indexOf(KEY_SEP, 1); at !== -1; at = key.indexOf(KEY_SEP, at + 1)) kept.add(key.slice(0, at));
+      kept.add(key);
+    }
+    const rows = [];
+    for (const parent of kept) {
+      const old = this.below.get(parent);
+      const element = parent ? this.rows.get(parent) : undefined;
+      if (!old || (parent && !element)) continue;  // VS Code has not fetched the rows below it
+      const fresh = this.build(element, true);
+      const keys = fresh.map(item => item.id ? `${parent}${KEY_SEP}${item.id}` : null);
+      if (keys.length !== old.length || keys.some((key, i) => !key || key !== old[i] || !this.rows.has(key))) {
+        this.held.clear();
+        return this.redrawAll();
+      }
+      fresh.forEach((item, i) => {
+        if (kept.has(keys[i])) return;
+        const row = this.rows.get(keys[i]);
+        assignRow(row, item);
+        rows.push(row);
+      });
+    }
+    if (rows.length) this.emitter.fire(rows);
+    const next = Math.min(...this.held.values()) - Date.now();
+    this.timer = setTimeout(() => this.update(), Math.max(0, next) + 50);
+  }
+}
+
+// Redraw a view whose data changed: through StableRows while a row is held, else one full redraw (TreeEvents), so
+// that a minimized window collects no burst of updates.
+function redrawView(provider, force = false) {
+  if (provider.stable.holding().length && !provider.events.since) provider.stable.update();
+  else provider.events.fire(force);
+}
+
 // ---------------------------------------------------------------- polling
 // A view refreshes N seconds (its interval setting) after its previous refresh ended. Refreshes therefore never
 // overlap or pile up, however short N is or however long a refresh takes: 0 means one after the other.
@@ -467,6 +577,7 @@ class JobsProvider {
     this.moved = new Set(state.get(MOVED_KEY) || []);  // and of this window, also before the state has saved them
     this.emitter = new vscode.EventEmitter();
     this.events = new TreeEvents(this.emitter);
+    this.stable = new StableRows((element, fromUpdate) => this.build(element, fromUpdate), this.emitter, () => this.events.fire(true));
     this.onDidChangeTreeData = this.emitter.event;
     this.jobs = [];
     this.groups = [];
@@ -480,13 +591,13 @@ class JobsProvider {
     this.statusBar.command = 'jobboard.jobs.focus';
   }
 
-  // Redraw only while the view is visible, and (with jobboard.updateWhileUnfocused off) the window focused; at most
-  // one redraw outstanding (TreeEvents).
+  // Redraw only while the view is visible, and (with jobboard.updateWhileUnfocused off) the window focused: the
+  // changed rows only (StableRows), or at most one full redraw outstanding (TreeEvents).
   render(force = false) {
     const seen = this.view && this.view.visible && (vscode.window.state.focused || config().get('updateWhileUnfocused'));
     if (seen || force) {
       this.stale = false;
-      this.events.fire(force);
+      redrawView(this, force);
     } else {
       this.stale = true;
     }
@@ -690,12 +801,22 @@ class JobsProvider {
   }
 
   getTreeItem(element) {
-    return element;
+    return this.stable.treeItem(element);
+  }
+
+  resolveTreeItem(item, element) {
+    return this.stable.hover(item, element);
   }
 
   getChildren(element) {
+    if (!element) this.events.fetched();
+    return this.stable.children(element);
+  }
+
+  // The rows below element (undefined: the top rows); fromUpdate: asked by StableRows.update, not by VS Code, so not
+  // a sign that VS Code shows element expanded.
+  build(element, fromUpdate = false) {
     if (!element) {
-      this.events.fetched();
       if (this.error) {
         const item = new vscode.TreeItem(`jobrun failed: ${this.error}`);
         item.iconPath = new vscode.ThemeIcon('error');
@@ -757,7 +878,7 @@ class JobsProvider {
     const item = job => jobItem(job, this.jobs);
     const entry = element.group || element.job;
     // a row VS Code shows expanded (e.g. restored after a reload) without an expand event: redraw it split
-    if (entry && entry.id && !expandedRows.has(entry.id)) {
+    if (!fromUpdate && entry && entry.id && !expandedRows.has(entry.id)) {
       expandedRows.add(entry.id);
       if (progressSplit(entry, this.jobs)) setTimeout(() => this.render(true), 0);
     }
@@ -1485,6 +1606,7 @@ class ResourcesProvider {
   constructor(state) {
     this.emitter = new vscode.EventEmitter();
     this.events = new TreeEvents(this.emitter);
+    this.stable = new StableRows(element => filteredRows(this, element), this.emitter, () => this.events.fire(true));
     this.onDidChangeTreeData = this.emitter.event;
     this.state = state;
     this.scope = state.get('resourcesScope') === 'mine' ? 'mine' : 'all';
@@ -1542,7 +1664,7 @@ class ResourcesProvider {
       this.busy = false;
     }
     this.describe();
-    this.events.fire();
+    redrawView(this);
     return true;
   }
 
@@ -1563,12 +1685,16 @@ class ResourcesProvider {
   }
 
   getTreeItem(element) {
-    return element;
+    return this.stable.treeItem(element);
+  }
+
+  resolveTreeItem(item, element) {
+    return this.stable.hover(item, element);
   }
 
   getChildren(element) {
     if (!element) this.events.fetched();
-    return filteredRows(this, element);
+    return this.stable.children(element);
   }
 
   rows(element) {
