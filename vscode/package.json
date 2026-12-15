@@ -132,6 +132,16 @@
         "icon": "$(archive)"
       },
       {
+        "command": "jobboard.trackSlurm",
+        "title": "Track on the Job Board",
+        "icon": "$(add)"
+      },
+      {
+        "command": "jobboard.hideUntracked",
+        "title": "Hide from Untracked",
+        "icon": "$(eye-closed)"
+      },
+      {
         "command": "jobboard.moveGroupToFinished",
         "title": "Move Finished Jobs to Finished",
         "icon": "$(archive)"
@@ -290,6 +300,26 @@
         }
       ],
       "view/item/context": [
+        {
+          "command": "jobboard.trackSlurm",
+          "when": "view == jobboard.jobs && viewItem == untracked",
+          "group": "inline@0"
+        },
+        {
+          "command": "jobboard.hideUntracked",
+          "when": "view == jobboard.jobs && viewItem == untracked",
+          "group": "inline@1"
+        },
+        {
+          "command": "jobboard.trackSlurm",
+          "when": "view == jobboard.jobs && viewItem == untracked",
+          "group": "3_manage@0"
+        },
+        {
+          "command": "jobboard.hideUntracked",
+          "when": "view == jobboard.jobs && viewItem == untracked",
+          "group": "3_manage@1"
+        },
         {
           "command": "jobboard.moveToFinished",
           "when": "view == jobboard.jobs && viewItem =~ /^(job|pool)-finished-movable$/",
@@ -462,6 +492,14 @@
         },
         {
           "command": "jobboard.moveToFinished",
+          "when": "false"
+        },
+        {
+          "command": "jobboard.trackSlurm",
+          "when": "false"
+        },
+        {
+          "command": "jobboard.hideUntracked",
           "when": "false"
         },
         {

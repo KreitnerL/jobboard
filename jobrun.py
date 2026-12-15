@@ -3091,6 +3091,108 @@ def cmd_sbatch(args) -> int:
     return cmd_track(args, job_id, log_owned=owned, after=after)
 
 
+# ---------------------------------------------------------------- untracked Slurm jobs
+# Your own Slurm jobs that were started without jobrun (plain sbatch, srun, salloc) and so are not on the board.
+# Only Slurm jobs: a plain process could be any of the hundreds a machine runs. A job leaves the list once it is
+# tracked (`jobrun track --slurm ID`), hidden (`jobrun untracked --hide ID`), or out of the queue. Jobs removed from the
+# board stay off the list, and so do jobs submitted moments ago, which `jobrun sbatch` may not have registered yet.
+UNTRACKED_TTL_S = 15  # how long one squeue answer serves every caller (each open window lists jobs every few seconds)
+UNTRACKED_GRACE_S = 10
+UNTRACKED_FIELDS = "JobID:|,State:|,Partition:|,NodeList:|,StartTime:|,SubmitTime:|,TimeLimit:|,Reason:|,tres-alloc:|," \
+                   "WorkDir:|,STDOUT:|,Name:"
+
+
+def _own_queue() -> list[dict] | None:
+    """Your jobs in the Slurm queue (squeue -u), cached for UNTRACKED_TTL_S; None without a working squeue here."""
+    if not shutil.which("squeue"):
+        return None
+    path = HOME / "untracked-cache.json"
+    cache = read_json(path, {}) or {}
+    now = time.time()
+    if now - cache.get("time", 0) < UNTRACKED_TTL_S and isinstance(cache.get("queue"), list):
+        return cache["queue"]
+    text, error = _slurm_call(["squeue", "-h", "-u", getpass.getuser(), "-O", UNTRACKED_FIELDS])
+    if error:
+        return None
+    queue = []
+    for line in text.splitlines():
+        parts = [p.strip() for p in line.split("|", 11)]
+        if len(parts) < 12:
+            continue
+        slurm_id, state, partition, nodelist, start, submit, limit, reason, tres, workdir, stdout, name = parts
+        pending = state == "PENDING"
+        alloc = _tres(tres)
+        queue.append({
+            "slurm_id": slurm_id, "name": name, "state": state.lower(), "partition": partition,
+            "nodes": None if nodelist in ("", "(null)") else nodelist,
+            "started": None if pending else _slurm_time(start), "expected_start": _slurm_time(start) if pending else None,
+            "submitted": _slurm_time(submit), "time_limit": limit, "time_limit_s": _slurm_limit(limit),
+            "reason": None if reason in ("", "None") else reason,
+            "cpus": int(alloc["cpu"]) if alloc.get("cpu", "").isdigit() else None, "mem": _size(alloc.get("mem"), "M"),
+            "gpus": int(alloc.get("gres/gpu", 0) or 0), "cwd": workdir or None, "stdout": stdout or None})
+    try:
+        write_json(path, {"time": now, "queue": queue})
+    except OSError:
+        pass
+    return queue
+
+
+def _hidden_untracked() -> set[str]:
+    return set((read_json(HOME / "untracked-hidden.json", {}) or {}).get("ids") or [])
+
+
+def untracked_slurm(metas: list[dict] | None = None) -> list[dict]:
+    """See the section comment; [] where this machine has no Slurm client."""
+    queue = _own_queue()
+    if not queue:
+        return []
+    known = {str(m["slurm_id"]) for m in (load_jobs() if metas is None else metas) if m.get("slurm_id")}
+    known |= {str(e["slurm_id"]) for e in removed_jobs().values() if e.get("slurm_id")}
+    skip = known | _hidden_untracked()
+    recent = time.time() - UNTRACKED_GRACE_S
+    return [job for job in queue
+            if job["slurm_id"] not in skip and job["slurm_id"].split("_")[0] not in known
+            and (job["submitted"] or 0) < recent]
+
+
+def untracked_hint(jobs: list[dict]) -> str:
+    """Lines for `jobrun ls` about untracked Slurm jobs ('' for none)."""
+    if not jobs:
+        return ""
+    listed = ", ".join(f"{j['slurm_id']} {j['name']}" for j in jobs[:5]) + (", ..." if len(jobs) > 5 else "")
+    return (f"\n{len(jobs)} Slurm job{'s' if len(jobs) > 1 else ''} of yours not on the board: {listed}\n"
+            "  add one: jobrun track --slurm ID   list or hide them: jobrun untracked")
+
+
+def cmd_untracked(args) -> int:
+    path = HOME / "untracked-hidden.json"
+    if args.hide or args.unhide:
+        queue = {job["slurm_id"] for job in _own_queue() or []}
+        # ids no longer in the queue are forgotten: Slurm does not reuse a job id soon
+        ids = {i for i in _hidden_untracked() | set(args.hide or []) if i in queue} - set(args.unhide or [])
+        HOME.mkdir(parents=True, exist_ok=True)
+        write_json(path, {"ids": sorted(ids)})
+        return 0
+    jobs = untracked_slurm()
+    if args.json:
+        print(json.dumps({"jobs": jobs, "hidden": sorted(_hidden_untracked())}))
+        return 0
+    if not jobs:
+        print("no untracked Slurm jobs" if shutil.which("squeue") else "no Slurm client (squeue) on this machine")
+        return 0
+    table = [("SLURM ID", "STATE", "NAME", "WHERE", "SINCE", "TIME LIMIT")]
+    now = time.time()
+    for job in jobs:
+        since = fmt_duration(now - job["started"]) if job["started"] else ""
+        where = job["nodes"] or (f"({job['reason']})" if job["reason"] else "")
+        table.append((job["slurm_id"], job["state"], job["name"][:40], where, since, job["time_limit"]))
+    widths = [max(len(row[i]) for row in table) for i in range(len(table[0]))]
+    for row in table:
+        print("  ".join(cell.ljust(w) for cell, w in zip(row, widths)).rstrip())
+    print("\nadd one to the board: jobrun track --slurm ID   hide one: jobrun untracked --hide ID")
+    return 0
+
+
 def visible_rows(days: float | None) -> list[dict]:
     """Rows to show; a group or pool stays complete as long as any member is visible."""
     rows = snapshots(load_jobs())
@@ -3111,10 +3213,10 @@ def cmd_ls(args) -> int:
     groups = group_rows(rows)
     if args.json:
         print(json.dumps({"schema": JSON_SCHEMA, "jobs": rows, "groups": groups,
-                          "settings": {key: setting(key) for key in SETTINGS}}))
+                          "settings": {key: setting(key) for key in SETTINGS}, "untracked": untracked_slurm()}))
         return 0
     if not rows:
-        print("no jobs")
+        print("no jobs" + untracked_hint(untracked_slurm()))
         return 0
     table = [("ID", "STATUS", "NAME", "PROGRESS", "RATE", "ETA", "LAST STEP", "ELAPSED", "WHERE")]
 
@@ -3154,6 +3256,9 @@ def cmd_ls(args) -> int:
     widths = [max(len(row[i]) for row in table) for i in range(len(table[0]))]
     for row in table:
         print("  ".join(cell.ljust(w) for cell, w in zip(row, widths)).rstrip())
+    hint = untracked_hint(untracked_slurm())
+    if hint:
+        print(hint)
     return 0
 
 
@@ -3405,7 +3510,8 @@ def record_removal(meta: dict, row: dict | None, why: str) -> None:
     """Append to removed.log: how the job ended, for waits and dependencies that look for it later, and who removed
     it, so that a job missing from the list can be traced."""
     row = row or {}
-    entry = {"removed": time.time(), "id": meta["id"], "name": meta.get("name"), "status": row.get("status"),
+    entry = {"removed": time.time(), "id": meta["id"], "name": meta.get("name"), "slurm_id": meta.get("slurm_id"),
+             "status": row.get("status"),
              "ended": row.get("ended"), "pool": meta.get("pool"), "role": meta.get("role"),
              "by": f"jobrun {why}", "host": socket.gethostname(), "pid": os.getpid(), "parent": _caller()}
     try:
@@ -3779,6 +3885,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--all", action="store_true", help="include all finished jobs")
     p.add_argument("--days", type=float, default=3, help="show finished jobs of the last N days (default 3)")
     p.set_defaults(func=cmd_ls)
+
+    p = sub.add_parser("untracked", help="your Slurm jobs that are not on the board (started without jobrun)")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--hide", nargs="+", metavar="SLURM_ID", help="leave these out of the list (and the Job Board)")
+    p.add_argument("--unhide", nargs="+", metavar="SLURM_ID", help="list these again")
+    p.set_defaults(func=cmd_untracked)
 
     p = sub.add_parser("res", help="CPU, RAM, GPU and VRAM of the nodes running jobs: use, Slurm reservations, per job")
     p.add_argument("--json", action="store_true")

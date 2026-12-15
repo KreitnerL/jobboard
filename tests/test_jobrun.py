@@ -1,3 +1,4 @@
+import argparse
 import json
 import os
 import shutil
@@ -13,6 +14,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import jobrun as jobrun_module  # noqa: E402
 
 JOBRUN = Path(__file__).resolve().parents[1] / "jobrun.py"
+
+
+@pytest.fixture(autouse=True)
+def no_real_squeue(tmp_path_factory, monkeypatch):
+    """Tests never see the queue of the machine they run on (its jobs would show up, e.g. in `jobrun ls`): a squeue
+    that fails comes first on PATH. A test that needs Slurm brings its stand-in."""
+    stub = tmp_path_factory.getbasetemp() / "no-squeue"
+    if not (stub / "squeue").exists():
+        stub.mkdir(exist_ok=True)
+        (stub / "squeue").write_text("#!/bin/sh\nexit 1\n")
+        (stub / "squeue").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{stub}{os.pathsep}{os.environ.get('PATH', '')}")
 
 
 @pytest.fixture
@@ -1228,6 +1241,80 @@ def test_cluster_lists_nodes_partitions_and_their_jobs(tmp_path, monkeypatch):
     # a second reader within CLUSTER_TTL_S gets the shared answer without asking Slurm again
     fake_slurm(monkeypatch, {"sinfo": "", "squeue": ""})
     assert {n["name"] for n in jobrun_module.cluster()["nodes"]} == {"gpu1", "gpu2", "ws"}
+
+
+def test_cluster_marks_a_job_its_node_still_releases(tmp_path, monkeypatch, capsys):
+    """squeue keeps listing an ended job as COMPLETING until its node has released it; Slurm then no longer counts
+    its allocation, so it is marked instead of shown as a running job that holds its CPUs and memory."""
+    monkeypatch.setattr(jobrun_module, "HOME", tmp_path)
+    monkeypatch.setattr(jobrun_module, "HOST", "ws")
+    monkeypatch.setattr(jobrun_module.getpass, "getuser", lambda: "me")
+    squeue = SQUEUE + "\n15|me|main|COMPLETING|3-00:00:00|2026-11-25T10:00:00|2026-11-26T09:00:00|gpu1|(null)|" \
+                      "cpu=24,mem=64G,node=1|None|lab|stuck"
+    fake_slurm(monkeypatch, {"sinfo": SINFO, "squeue": squeue})
+    jobs = {j["name"]: j for j in {n["name"]: n for n in jobrun_module.cluster()["nodes"]}["gpu1"]["jobs"]}
+    assert jobs["stuck"]["completing"] and not jobs["train | big"]["completing"]
+    jobrun_module.cmd_cluster(argparse.Namespace(json=False, jobs=True, partition=None))
+    out = capsys.readouterr().out
+    assert "stopping since" in out and "2 jobs" in out.split("\n  gpu1")[1].split("\n")[0]
+
+
+def _own_squeue(*lines):
+    """squeue -u lines (UNTRACKED_FIELDS) for jobs submitted an hour ago."""
+    submitted = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - 3600))
+    return "\n".join(line.replace("SUBMIT", submitted) for line in lines)
+
+
+def test_untracked_lists_own_slurm_jobs_that_are_not_on_the_board(tmp_path, monkeypatch, capsys):
+    """Slurm jobs started without jobrun are listed; tracked, removed, hidden and just submitted ones are not."""
+    monkeypatch.setattr(jobrun_module, "HOME", tmp_path)
+    monkeypatch.setattr(jobrun_module, "JOBS", tmp_path / "jobs")
+    monkeypatch.setattr(jobrun_module.getpass, "getuser", lambda: "me")
+    just_now = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - 2))
+    squeue = _own_squeue(
+        "21|RUNNING|main|gpu1|2026-11-26T10:00:00|SUBMIT|1-00:00:00|None|cpu=8,mem=64G,node=1,gres/gpu=1|/w|/w/%j.out|plain sbatch",
+        "22|RUNNING|main|gpu1|2026-11-26T10:00:00|SUBMIT|1-00:00:00|None|cpu=8,mem=8G,node=1|/w|/w/out|tracked",
+        "23|RUNNING|main|gpu1|2026-11-26T10:00:00|SUBMIT|1-00:00:00|None|cpu=8,mem=8G,node=1|/w|/w/out|removed",
+        "24|PENDING|main|(null)|2026-11-27T12:00:00|SUBMIT|4:00:00|Priority|cpu=4,mem=8G,node=1|/w|/w/out|queued | big",
+        "25_3|RUNNING|main|gpu1|2026-11-26T10:00:00|SUBMIT|1:00:00|None|cpu=1,mem=1G,node=1|/w|/w/out|array task",
+        f"26|PENDING|main|(null)|N/A|{just_now}|1:00:00|None|cpu=1,mem=1G,node=1|/w|/w/out|being registered",
+        "27|RUNNING|main|gpu1|2026-11-26T10:00:00|SUBMIT|1:00:00|None|cpu=1,mem=1G,node=1|/w|/w/out|hidden")
+    fake_slurm(monkeypatch, {"squeue": squeue})
+    (tmp_path / "jobs").mkdir()
+    for job_id, slurm_id in (("a", "22"), ("b", "25")):
+        jobrun_module.write_json(tmp_path / "jobs" / f"{job_id}.json", {"id": job_id, "kind": "slurm", "slurm_id": slurm_id})
+    (tmp_path / "removed.log").write_text(json.dumps({"id": "c", "slurm_id": "23", "removed": 1}) + "\n")
+    jobrun_module.cmd_untracked(argparse.Namespace(hide=["27"], unhide=None, json=False))
+    found = {job["slurm_id"]: job for job in jobrun_module.untracked_slurm()}
+    assert sorted(found) == ["21", "24"]
+    assert found["21"]["state"] == "running" and found["21"]["gpus"] == 1 and found["21"]["nodes"] == "gpu1"
+    assert found["24"]["name"] == "queued | big" and found["24"]["reason"] == "Priority"
+    assert found["24"]["expected_start"] and not found["24"]["started"]
+    jobrun_module.cmd_ls(argparse.Namespace(json=True, all=False, days=3))
+    assert [job["slurm_id"] for job in json.loads(capsys.readouterr().out)["untracked"]] == ["21", "24"]
+    jobrun_module.cmd_ls(argparse.Namespace(json=False, all=False, days=3))
+    assert "2 Slurm jobs of yours not on the board: 21 plain sbatch, 24 queued | big" in capsys.readouterr().out
+    jobrun_module.cmd_untracked(argparse.Namespace(hide=None, unhide=["27"], json=False))
+    assert "27" in {job["slurm_id"] for job in jobrun_module.untracked_slurm()}
+
+
+def test_untracked_is_empty_without_slurm_and_forgets_hidden_jobs_that_left(tmp_path, monkeypatch):
+    monkeypatch.setattr(jobrun_module, "HOME", tmp_path)
+    monkeypatch.setattr(jobrun_module, "JOBS", tmp_path / "jobs")
+    monkeypatch.setattr(jobrun_module.getpass, "getuser", lambda: "me")
+    monkeypatch.setattr(jobrun_module.shutil, "which", lambda name: None)
+    assert jobrun_module.untracked_slurm() == []
+    fake_slurm(monkeypatch, {"squeue": _own_squeue(
+        "31|RUNNING|main|gpu1|2026-11-26T10:00:00|SUBMIT|1:00:00|None|cpu=1,mem=1G,node=1|/w|/w/out|still here")})
+    jobrun_module.write_json(tmp_path / "untracked-hidden.json", {"ids": ["30", "31"]})
+    jobrun_module.cmd_untracked(argparse.Namespace(hide=["31"], unhide=None, json=False))
+    assert jobrun_module.read_json(tmp_path / "untracked-hidden.json")["ids"] == ["31"]  # 30 left the queue
+
+
+def test_removed_log_keeps_the_slurm_id(tmp_path, monkeypatch):
+    monkeypatch.setattr(jobrun_module, "HOME", tmp_path)
+    jobrun_module.record_removal({"id": "x", "slurm_id": "41"}, None, "rm")
+    assert jobrun_module.removed_jobs()["x"]["slurm_id"] == "41"
 
 
 def test_gpu_state_is_busy_from_half_of_utilization_or_vram():

@@ -314,6 +314,13 @@ A job still in the queue shows when the scheduler expects to start it, on which 
 `squeue`; `sacct` has none), and it moves as other jobs end early or higher-priority jobs arrive. Jobs waiting for a
 dependency usually have no estimate.
 
+Your Slurm jobs that were started without jobrun (plain `sbatch`, `srun`, `salloc`) are listed too, under **Untracked
+Slurm jobs** at the bottom of the Jobs panel, with their state, node and times from `squeue`. Without their log the
+board has no progress, stall check or notification for them: **Track** (the + button) adopts one, as
+`jobrun track --slurm ID` does; **Hide** leaves one out. `jobrun ls` names them in its last line, and `jobrun untracked`
+lists them (`--hide ID`, `--unhide ID`). Jobs removed from the board with `rm` stay off this list. Plain processes are
+not listed: a machine runs too many to tell which are yours to watch.
+
 ## Wait for jobs
 
 ```bash
@@ -434,6 +441,7 @@ a sensible progress unit, declares the job's CPU budget, checks `jobrun res` bef
 | `sbatch -- ARGS` | Submit with `sbatch` and track |
 | `track --pid PID` / `--slurm ID` | Adopt a running process or Slurm job; a process's log is detected from its stdout |
 | `ls [--all] [--json]` | List jobs (finished ones from the last 3 days unless `--all`) |
+| `untracked [--hide ID]` | Your Slurm jobs that are not on the board (started without jobrun) |
 | `res [--json]` | CPU, RAM, GPU, VRAM per node: used and reserved, per job |
 | `cluster [-j] [-p PART] [--json]` | All Slurm nodes and this machine: CPUs, RAM, GPUs allocated of total, with one GPU light and VRAM / UTL; `-j`: each GPU and the jobs on each node |
 | `show ID` · `log ID [-f]` | Details as JSON · tail the log |

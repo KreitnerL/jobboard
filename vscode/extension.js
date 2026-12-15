@@ -617,6 +617,7 @@ class JobsProvider {
       if (Array.isArray(data)) [this.jobs, this.groups] = [data, []];  // jobrun < 0.1
       else if ((data.schema || 1) > JSON_SCHEMA) throw new Error('jobrun is newer than this extension; update the extension');
       else [this.jobs, this.groups] = [data.jobs || [], data.groups || []];
+      this.untracked = (data && data.untracked) || [];  // your Slurm jobs started without jobrun
       jobrunSettings = data.settings || {};
       this.jobs.forEach(normalize);
       this.groups.forEach(normalize);
@@ -824,7 +825,8 @@ class JobsProvider {
         return [item];
       }
       if (!this.loaded) return [new vscode.TreeItem('Loading…')];
-      if (!this.jobs.length) return [];  // shows the welcome content (Run Demo, Set Up) from package.json
+      const untracked = this.untracked && this.untracked.length ? [untrackedSection(this.untracked)] : [];
+      if (!this.jobs.length) return untracked;  // none: shows the welcome content (Run Demo, Set Up) from package.json
       const warnings = (this.lowDisks || []).map(diskItem);
       // a pool's workers are listed under the pool
       const pools = new Set(this.jobs.filter(job => job.kind === 'pool').map(job => job.id));
@@ -861,7 +863,7 @@ class JobsProvider {
       const grouping = config().get('groupBy');
       if (grouping === 'none') {
         const all = entries(top);
-        return [...warnings, ...entryItems([...active(all), ...finished(all)], this.jobs)];
+        return [...warnings, ...entryItems([...active(all), ...finished(all)], this.jobs), ...untracked];
       }
       if (grouping === 'host') {
         const hostOf = job => job.kind === 'pool' ? 'pools' : job.host || 'unknown';
@@ -870,11 +872,12 @@ class JobsProvider {
           const list = entries(top.filter(job => hostOf(job) === host), `${host}/`);
           return { host, list: [...active(list), ...finished(list)], busy: active(list).length };
         }).sort((a, b) => (b.busy > 0) - (a.busy > 0) || a.host.localeCompare(b.host, undefined, { numeric: true }));
-        return [...warnings, ...sections.map(sec => section(sec.host, sec.list, sec.busy > 0, true))];
+        return [...warnings, ...sections.map(sec => section(sec.host, sec.list, sec.busy > 0, true)), ...untracked];
       }
       const all = entries(top);
-      return [...warnings, section('Running', active(all), true), section('Finished', finished(all), false)];
+      return [...warnings, section('Running', active(all), true), section('Finished', finished(all), false), ...untracked];
     }
+    if (element.untracked) return element.untracked.map(untrackedItem);
     const item = job => jobItem(job, this.jobs);
     const entry = element.group || element.job;
     // a row VS Code shows expanded (e.g. restored after a reload) without an expand event: redraw it split
@@ -947,6 +950,62 @@ function section(label, entries, expanded, ordered = false) {
 
 function entryItems(entries, jobs) {
   return entries.map(e => e.members ? groupItem(e, jobs) : jobItem(e, jobs));
+}
+
+// ---------------------------------------------------------------- untracked Slurm jobs
+// Your Slurm jobs that were started without jobrun (`jobrun untracked`): Slurm tells their state, node and times, but
+// without a log the board has no progress, no stall check and no notification for them until they are tracked.
+function untrackedSection(jobs) {
+  const item = new vscode.TreeItem(`Untracked Slurm jobs (${jobs.length})`, vscode.TreeItemCollapsibleState.Collapsed);
+  item.id = 'section-untracked';
+  item.untracked = jobs;
+  item.contextValue = 'untracked-section';
+  item.iconPath = new vscode.ThemeIcon('eye');
+  item.tooltip = new vscode.MarkdownString('Your Slurm jobs that were started without jobrun (plain `sbatch`, `srun`, '
+    + '`salloc`). Slurm reports their state and times only: **Track** puts one on the board with its log, progress and '
+    + 'notifications (`jobrun track --slurm ID`); **Hide** leaves one out of this list.');
+  return item;
+}
+
+function untrackedText(job) {
+  const now = Date.now() / 1000;
+  const limit = job.time_limit_s ? `limit ${duration(job.time_limit_s)}` : '';
+  if (job.state === 'pending') {
+    const start = job.expected_start ? `starts ${clock(job.expected_start)}` : '';
+    return [`pending${job.reason ? ` (${job.reason})` : ''}`, start, limit];
+  }
+  const since = job.started ? duration(Math.max(0, now - job.started)) : '';
+  // completing: ended, but its node has not released it yet
+  if (job.state === 'completing') return ['stopping', job.nodes];  // ended; its time since the start says little
+  return [job.state, job.nodes, since, job.state === 'running' ? limit : ''];
+}
+
+function untrackedItem(job) {
+  const item = new vscode.TreeItem(job.name || `slurm ${job.slurm_id}`);
+  item.id = `untracked:${job.slurm_id}`;
+  item.slurmJob = job;
+  item.contextValue = 'untracked';
+  item.description = [...untrackedText(job), `slurm ${job.slurm_id}`].filter(Boolean).join(' · ');
+  const icon = { running: 'server-process', pending: 'clock', completing: 'debug-stop' }[job.state] || 'circle-outline';
+  item.iconPath = new vscode.ThemeIcon(icon);
+  const rows = [
+    ['state', untrackedText(job)[0]], ['partition', job.partition], ['nodes', job.nodes],
+    ['submitted', job.submitted && new Date(job.submitted * 1000).toLocaleString()],
+    ['started', job.started && new Date(job.started * 1000).toLocaleString()],
+    ['expected start', job.expected_start && new Date(job.expected_start * 1000).toLocaleString()],
+    ['time limit', job.time_limit],
+    ['allocation', [job.cpus && `${job.cpus} CPU`, job.mem && bytes(job.mem), job.gpus && `${job.gpus} GPU`].filter(Boolean).join(' · ')],
+    ['cwd', job.cwd], ['output', job.stdout],
+  ].filter(([, value]) => value);
+  const tip = new vscode.MarkdownString();
+  tip.appendMarkdown('**');
+  tip.appendText(job.name || '');
+  tip.appendMarkdown(`** (slurm ${job.slurm_id}) — started without jobrun\n\n`);
+  for (const [key, value] of rows) tip.appendMarkdown(`${key}: \`${value}\`  \n`);
+  tip.appendMarkdown('\n*Slurm reports its state and times only. **Track** puts it on the board with its log, progress '
+    + `and notifications (\`jobrun track --slurm ${job.slurm_id}\`); **Hide** leaves it out of this list.*`);
+  item.tooltip = tip;
+  return item;
 }
 
 function diskItem(disk) {
@@ -2364,6 +2423,10 @@ function activate(context) {
       const owner = item && (item.group ? `group:${item.group.name}` : item.job ? `pool:${item.job.id}` : null);
       if (owner) provider.moveToFinished(provider.movable().filter(job => provider.runningOwner(job) === owner).map(job => job.id));
     }),
+    vscode.commands.registerCommand('jobboard.trackSlurm', item => item && item.slurmJob
+      && run(['track', '--slurm', item.slurmJob.slurm_id], `Tracking ${item.slurmJob.name || item.slurmJob.slurm_id}`)),
+    vscode.commands.registerCommand('jobboard.hideUntracked', item => item && item.slurmJob
+      && run(['untracked', '--hide', item.slurmJob.slurm_id], `Hid ${item.slurmJob.name || item.slurmJob.slurm_id}`)),
     vscode.commands.registerCommand('jobboard.moveAllToFinished', () => provider.moveToFinished(provider.movable().map(job => job.id))),
     vscode.commands.registerCommand('jobboard.demo', () => run(['demo'], 'Started the demo jobs')),
     vscode.commands.registerCommand('jobboard.setup', () => {
