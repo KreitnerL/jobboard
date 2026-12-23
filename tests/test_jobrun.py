@@ -1634,3 +1634,90 @@ def test_stopped_slurm_job_still_completing_shows_stopping(tmp_path, monkeypatch
     assert status == "stopping" and "COMPLETING" in reason
     status, _, _, reason = jobrun_module.job_status({**meta, "id": "j44", "slurm_id": 44}, slurm, time.time())
     assert (status, reason) == ("stopped", None)
+
+
+QUEUE = """\
+1|RUNNING|0:0|2026-12-22T10:00:00|2026-12-23T10:00:00|eris|(null)|None
+2|PENDING|0:0|2026-12-23T12:00:00|2026-12-24T12:00:00||pluto|Priority
+3|COMPLETED|0:0|2026-12-22T10:00:00|2026-12-22T11:00:00|eris|(null)|None
+4|OUT_OF_MEMORY|0:125|2026-12-22T10:00:00|2026-12-22T11:00:00|eris|(null)|OutOfMemory
+5|FAILED|2:0|2026-12-22T10:00:00|2026-12-22T11:00:00|eris|(null)|NonZeroExitCode
+6|CANCELLED|0:0|2026-12-22T11:00:00|2026-12-22T11:00:00||(null)|Priority
+"""
+
+
+def slurm_answers(monkeypatch, tmp_path, answers: dict[str, str | None]):
+    """Slurm commands print answers[name]; None makes them fail. Changing answers takes effect at the next refresh."""
+    def run(cmd, **kwargs):
+        out = answers.get(cmd[0])
+        return subprocess.CompletedProcess(cmd, int(out is None), stdout=out or "",
+                                           stderr="Connection refused" if out is None else "")
+    monkeypatch.setattr(jobrun_module, "HOME", tmp_path)
+    monkeypatch.setattr(jobrun_module, "SACCT_TTL_S", 0)
+    monkeypatch.setattr(jobrun_module.subprocess, "run", run)
+    monkeypatch.setattr(jobrun_module.shutil, "which", lambda name: "/usr/bin/" + name)
+
+
+def test_squeue_answers_while_sacct_fails(tmp_path, monkeypatch):
+    slurm_answers(monkeypatch, tmp_path, {"sacct": None, "squeue": QUEUE})
+    info = jobrun_module.query_slurm(list("123456"))
+    assert {i: info[i]["status"] for i in "123456"} == {
+        "1": "running", "2": "waiting", "3": "done", "4": "error", "5": "error", "6": "cancelled"}
+    assert (info["4"]["reason"], info["5"]["reason"]) == ("out of memory", "exit code 2")
+    assert info["1"]["host"] == "eris" and info["1"]["ended"] is None  # squeue's end is the time limit
+    assert info["2"]["started"] is None and info["2"]["sched_nodes"] == "pluto"
+    assert info["2"]["expected_start"] and info["2"]["pending_reason"] == "Priority"
+
+
+def test_last_known_states_survive_a_slurm_outage(tmp_path, monkeypatch):
+    answers = {"sacct": None, "squeue": QUEUE}
+    slurm_answers(monkeypatch, tmp_path, answers)
+    jobrun_module.query_slurm(["1", "3"])
+    answers["squeue"] = None  # nothing answers: keep what is known
+    info = jobrun_module.query_slurm(["1", "3", "9"])
+    assert [info[i]["status"] for i in "139"] == ["running", "done", "unknown"]
+    assert "Connection refused" in info["9"]["reason"]
+    answers["squeue"] = ""  # the controller has forgotten both jobs
+    info = jobrun_module.query_slurm(["1"])
+    assert info["1"]["status"] == "ended" and info["1"]["provisional"] and info["1"]["ended"]
+    assert info["3"]["status"] == "done" and not info["3"].get("provisional")
+    first_noticed = info["1"]["ended"]
+    assert jobrun_module.query_slurm(["1"])["1"]["ended"] == first_noticed
+    answers["sacct"] = "1|TIMEOUT|0:0|2026-12-22T10:00:00|2026-12-22T11:00:00|eris\n"  # back: sacct decides again
+    info = jobrun_module.query_slurm(["1"])
+    assert info["1"]["status"] == "error" and info["1"]["reason"] == "time limit"
+
+
+def test_sacct_takes_over_again_and_dependents_wait_for_it(jobrun, tmp_path, monkeypatch):
+    stubs = tmp_path / "slurm"
+    stubs.mkdir()
+    log = tmp_path / "train-42.out"
+    log.write_text("JOBRUN_PROGRESS 3/10\n")
+    for name in ("sacct", "squeue"):  # prints <name>.out, fails without it
+        (stubs / name).write_text(f'#!/bin/sh\ncase "$*" in *STDOUT*) f={stubs}/meta.out;; *) f={stubs}/{name}.out;; esac\n'
+                                  f'[ {name} = sacct ] && f={stubs}/sacct.out\ncat "$f" 2>/dev/null\n')
+        (stubs / name).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{stubs}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("JOBRUN_WAIT_POLL_S", "0.5")
+
+    def refresh():
+        (jobrun.home / "sacct-cache.json").unlink(missing_ok=True)
+        return rows(jobrun)
+
+    (stubs / "meta.out").write_text(f"42|42|{tmp_path}/%x-%j.out|{tmp_path}|eris|2026-12-22T10:00:00|train.sbatch|train\n")
+    (stubs / "squeue.out").write_text("42|RUNNING|0:0|2026-12-22T10:00:00|2026-12-23T10:00:00|eris|(null)|None\n")
+    jobrun("track", "--slurm", "42")
+    row = refresh()["train"]
+    assert (row["status"], row["log"], row["done"]) == ("running", str(log), 3)
+
+    (stubs / "squeue.out").write_text("")
+    row = refresh()["train"]
+    assert row["status"] == "ended" and row["provisional"] and "until sacct answers" in row["reason"]
+    jobrun("run", "--name", "follow", "--after", row["id"], "--", "true")
+    time.sleep(2)  # several dependency checks
+    assert refresh()["follow"]["status"] == "waiting"
+
+    (stubs / "sacct.out").write_text("42|COMPLETED|0:0|2026-12-22T10:00:00|2026-12-22T11:00:00|eris\n")
+    row = refresh()["train"]
+    assert row["status"] == "done" and not row["provisional"] and row["reason"] is None
+    assert wait_for(jobrun, "follow", "done")["exit_code"] == 0

@@ -288,45 +288,83 @@ def _slurm_time(value: str | None) -> float | None:
 
 
 def query_slurm(ids: list[str]) -> dict[str, dict]:
-    """sacct states, cached for SACCT_TTL_S across all readers so open dashboards don't hammer slurmdbd."""
+    """Slurm job states, cached for SACCT_TTL_S across all readers so open dashboards don't hammer slurmdbd.
+
+    sacct is asked first at every refresh. Only when it fails (e.g. slurmdbd is down) does squeue answer instead, so
+    the states come from sacct again as soon as it is back."""
     if not ids or not shutil.which("sacct"):
         return {}
     cache_path = HOME / "sacct-cache.json"
     cache = read_json(cache_path, {}) or {}
-    if time.time() - cache.get("time", 0) < SACCT_TTL_S and set(ids) <= set(cache.get("info", {})):
-        return cache["info"]
+    known = cache.get("info") or {}
+    if time.time() - cache.get("time", 0) < SACCT_TTL_S and set(ids) <= set(known):
+        return known
+    text, error = _slurm_call(["sacct", "-X", "-n", "-P", "-j", ",".join(ids),
+                               "-o", "JobIDRaw,State,ExitCode,Start,End,NodeList"],
+                              timeout=10 if cache.get("sacct_error") else 30)
+    if error:
+        # every cached job is refreshed, not only ids: readers ask for different jobs but share the cache's age
+        info = _queue_states(set(ids) | set(known), known, error)
+    else:
+        info = {}
+        for line in text.splitlines():
+            parts = line.split("|")
+            if len(parts) >= 6:
+                info[parts[0]] = _slurm_state(*parts[1:6])
+        pending = [slurm_id for slurm_id, job in info.items() if job["status"] == "waiting"]
+        for slurm_id, start in _pending_starts(pending).items():
+            info[slurm_id].update(start)
+        for slurm_id in _completing([slurm_id for slurm_id, job in info.items() if job["status"] not in ACTIVE]):
+            info[slurm_id]["completing"] = True
     try:
-        out = subprocess.run(["sacct", "-X", "-n", "-P", "-j", ",".join(ids),
-                              "-o", "JobIDRaw,State,ExitCode,Start,End,NodeList"],
-                             capture_output=True, text=True, timeout=30).stdout
-    except (OSError, subprocess.SubprocessError):
-        return {}
-    info = {}
-    for line in out.splitlines():
-        parts = line.split("|")
-        if len(parts) < 6:
-            continue
-        slurm_id, state, code, start, end, nodes = parts[:6]
-        status, reason = SLURM_STATES.get(state.split()[0] if state else "", ("unknown", None))
-        exit_code = int(code.split(":")[0]) if code[:1].isdigit() else None
-        if status == "stopped" and _slurm_time(start) is None:
-            status = "cancelled"  # cancelled before it ever started
-        if status == "error" and reason is None and exit_code:
-            reason = f"exit code {exit_code}"
-        info[slurm_id] = {
-            "status": status, "reason": reason, "exit_code": exit_code, "started": _slurm_time(start),
-            "ended": None if status in ACTIVE else _slurm_time(end),
-            "host": None if nodes in ("", "None assigned") else nodes,
-        }
-    pending = [slurm_id for slurm_id, job in info.items() if job["status"] == "waiting"]
-    for slurm_id, start in _pending_starts(pending).items():
-        info[slurm_id].update(start)
-    for slurm_id in _completing([slurm_id for slurm_id, job in info.items() if job["status"] not in ACTIVE]):
-        info[slurm_id]["completing"] = True
-    try:
-        write_json(cache_path, {"time": time.time(), "info": info})
+        write_json(cache_path, {"time": time.time(), "info": info, "sacct_error": error})
     except OSError:
         pass
+    return info
+
+
+def _slurm_state(state: str, code: str, start: str, end: str, nodes: str) -> dict:
+    """A job's state from the fields that sacct and squeue both report."""
+    status, reason = SLURM_STATES.get(state.split()[0] if state else "", ("unknown", None))
+    exit_code = int(code.split(":")[0]) if code[:1].isdigit() else None
+    if status == "stopped" and _slurm_time(start) is None:
+        status = "cancelled"  # cancelled before it ever started
+    if status == "error" and reason is None and exit_code:
+        reason = f"exit code {exit_code}"
+    return {"status": status, "reason": reason, "exit_code": exit_code, "started": _slurm_time(start),
+            "ended": None if status in ACTIVE else _slurm_time(end),
+            "host": None if nodes in ("", "None assigned") else nodes}
+
+
+def _queue_states(ids: set[str], known: dict[str, dict], sacct_error: str) -> dict[str, dict]:
+    """States without sacct. squeue lists queued and running jobs, and ended ones until the controller forgets them
+    (MinJobAge, 5 minutes by default). A job it no longer lists keeps its last known end; without one it is "ended"
+    and provisional: not cached as final, so sacct can still replace it. If squeue fails too, the last known states
+    are kept."""
+    now = time.time()
+    text, error = _slurm_call(["squeue", "-h", "-t", "all", "-u", getpass.getuser(), "-O",
+                               "JobID:|,State:|,exit_code:|,StartTime:|,EndTime:|,NodeList:|,SchedNodes:|,Reason:"])
+    blank = {"exit_code": None, "started": None, "ended": None, "host": None}
+    if error:
+        return {i: known.get(i) or {**blank, "status": "unknown", "reason": f"{sacct_error}; {error}"} for i in ids}
+    info = {}
+    for line in text.splitlines():
+        parts = [part.strip() for part in line.split("|", 7)]
+        if len(parts) < 8 or parts[0] not in ids:
+            continue
+        slurm_id, state, code, start, end, nodes, sched_nodes, why = parts
+        # a job without nodes has not started: squeue then gives the expected start, or the time it was cancelled
+        job = info[slurm_id] = _slurm_state(state, code, start if nodes else "", end, nodes)
+        if job["status"] == "waiting":
+            job.update(_expected_start(start, sched_nodes, why))
+    for slurm_id in ids - set(info):
+        last = known.get(slurm_id) or {}
+        if last and last["status"] not in ACTIVE:
+            info[slurm_id] = {k: v for k, v in last.items() if k != "completing"}
+        else:
+            info[slurm_id] = {**blank, "status": "ended", "provisional": True, "started": last.get("started"),
+                              "host": last.get("host"), "ended": now if last.get("status") in ("starting", "waiting", "running") else None,
+                              "reason": f"left the Slurm queue, outcome unknown until sacct answers ({sacct_error})"}
     return info
 
 
@@ -360,10 +398,13 @@ def _pending_starts(ids: list[str]) -> dict[str, dict]:
         if len(parts) < 4 or parts[0] not in wanted:
             continue
         slurm_id, start, nodes, reason = (part.strip() for part in parts)
-        starts[slurm_id] = {"expected_start": _slurm_time(start),
-                            "sched_nodes": None if nodes in ("", "(null)") else nodes,
-                            "pending_reason": None if reason in ("", "None") else reason}
+        starts[slurm_id] = _expected_start(start, nodes, reason)
     return starts
+
+
+def _expected_start(start: str, nodes: str, reason: str) -> dict:
+    return {"expected_start": _slurm_time(start), "sched_nodes": None if nodes in ("", "(null)") else nodes,
+            "pending_reason": None if reason in ("", "None") else reason}
 
 
 def _slurm_log(pattern: str, info: dict) -> str:
@@ -377,17 +418,17 @@ def _slurm_log(pattern: str, info: dict) -> str:
 
 
 def slurm_meta(slurm_id: str, attempts: int = 10, log_pattern: str | None = None) -> dict:
-    """Metadata from sacct (scontrol is disabled on some clusters); retries until the job shows up.
+    """Metadata from sacct (scontrol is disabled on some clusters), or from squeue when sacct fails; retries until
+    the job shows up.
 
     The log is the job's StdOut, or log_pattern (sbatch patterns like %x-%j.err) to follow e.g. stderr.
     """
     fields = ["JobIDRaw", "JobID", "JobName", "StdOut", "WorkDir", "NodeList", "Submit", "SubmitLine"]
     for attempt in range(attempts):
-        out = subprocess.run(["sacct", "-X", "-n", "-P", "-j", slurm_id, "-o", ",".join(fields)],
-                             capture_output=True, text=True)
-        line = next((l for l in out.stdout.splitlines() if l.startswith(f"{slurm_id}|")), None)
-        if line:
-            info = dict(zip(fields, line.split("|", len(fields) - 1)))
+        text, error = _slurm_call(["sacct", "-X", "-n", "-P", "-j", slurm_id, "-o", ",".join(fields)])
+        line = next((l for l in (text or "").splitlines() if l.startswith(f"{slurm_id}|")), None)
+        info = dict(zip(fields, line.split("|", len(fields) - 1))) if line else _queue_meta(slurm_id) if error else None
+        if info:
             return {
                 "kind": "slurm", "slurm_id": slurm_id, "name": info["JobName"],
                 "cmd": [info["SubmitLine"]] if info["SubmitLine"] else [], "cwd": info["WorkDir"],
@@ -397,6 +438,18 @@ def slurm_meta(slurm_id: str, attempts: int = 10, log_pattern: str | None = None
         if attempt + 1 < attempts:
             time.sleep(0.5)
     return {"kind": "slurm", "slurm_id": slurm_id, "name": f"slurm-{slurm_id}", "started": time.time()}
+
+
+def _queue_meta(slurm_id: str) -> dict | None:
+    """The fields slurm_meta reads from sacct, from squeue; the command is the script without sbatch's options."""
+    text, _ = _slurm_call(["squeue", "-h", "-t", "all", "-j", slurm_id, "-O",
+                           "JobID:|,JobArrayID:|,STDOUT:|,WorkDir:|,NodeList:|,SubmitTime:|,Command:|,Name:"])
+    for line in (text or "").splitlines():
+        parts = [part.strip() for part in line.split("|", 7)]
+        if len(parts) == 8 and parts[0] == slurm_id:
+            return dict(zip(("JobIDRaw", "JobID", "StdOut", "WorkDir", "NodeList", "Submit", "SubmitLine", "JobName"),
+                            parts))
+    return None
 
 
 # ---------------------------------------------------------------- supervisor
@@ -511,10 +564,11 @@ def wait_for_dependencies(job_id: str) -> str | None:
                 status = (removed.get(failed) or {}).get("status")
                 return f"dependency {failed} was removed" + (f" ({status})" if status else "")
         rows = snapshots([m for m in deps if m])
-        bad = next((r for r in rows if r["status"] not in ACTIVE and r["status"] != "done"), None)
+        # an outcome that is unknown only while sacct fails neither starts nor cancels the job
+        bad = next((r for r in rows if r["status"] not in ACTIVE and r["status"] != "done" and not r["provisional"]), None)
         if bad:
             return f"dependency {bad['name']}: {bad['status']}"
-        if all(r["status"] == "done" for r in rows):
+        if all(r["status"] == "done" and not r["provisional"] for r in rows):
             return None
         for _ in range(int(WAIT_POLL_S / 0.5)):  # sleep, but react to stop quickly
             if stop:
@@ -632,7 +686,11 @@ def job_status(meta: dict, slurm: dict, now: float) -> tuple[str, float | None, 
         if info.get("completing") and status not in ACTIVE:
             reason = COMPLETING_NOTE + (f"; {reason}" if reason else "")
             status = "stopping" if status == "stopped" else status
-        return status, info["ended"], info["exit_code"], reason
+        ended = info["ended"]
+        if info.get("provisional"):  # sacct fails and squeue no longer lists the job
+            status = "stopped" if stopped else status
+            ended = ended or (_mtime(Path(meta["log"])) if meta.get("log") else None)
+        return status, ended, info["exit_code"], reason
     if kind == "process":
         heartbeat = _file(job_id, ".hb")
         if meta.get("host") == HOST:
@@ -1018,7 +1076,8 @@ def snapshot(meta: dict, slurm: dict) -> dict:
     except OSError:
         row["log_bytes"] = None
     row["log_dropped"] = dropped_bytes(job_id) if meta.get("log_owned") else 0
-    if status in FINAL and not slurm_info.get("completing"):
+    row["provisional"] = bool(slurm_info.get("provisional")) and status in FINAL
+    if status in FINAL and not slurm_info.get("completing") and not row["provisional"]:
         state["final"] = row
     try:
         write_json(state_path, state)
@@ -1053,6 +1112,7 @@ def snapshots(metas: list[dict]) -> list[dict]:
         for key in ("pool", "role", "items", "item_rate", "item_label", "item_at", "item_idle_s"):
             row.setdefault(key, None)
         row.setdefault("item_stalled", False)
+        row.setdefault("provisional", False)
         row.setdefault("stall_note", None)
         row.setdefault("stalled_at", None)
         deps = [d for d in (by_id.get(dep) or snapshot_or_none(dep, slurm) for dep in row["after"]) if d]
@@ -1198,6 +1258,7 @@ def pool_row(meta: dict, members: list[dict], now: float, stopped: bool = False)
         "progress_at": progress_at,
         "step_s": step_s, "idle_s": idle_s if status == "running" else None, "finishing": finishing,
         "stage": None, "stage_no": None, "stage_of": None, "stages": [], "reason": reason,
+        "provisional": not active and any(r.get("provisional") for r in workers),
         "stalled": stalled and status == "running" and not finishing,
         "stall_note": (live or {}).get("stall_note") if stalled and status == "running" and not finishing else None,
         "events": events[-5:], "event_count": hidden + len(events),
@@ -1950,12 +2011,12 @@ SLURM_NEEDED = {"sinfo": "nodes, partitions and what is allocated on them",
                 "squeue": "the jobs on each node and the queue's start estimates"}
 
 
-def _slurm_call(args: list[str]) -> tuple[str | None, str | None]:
+def _slurm_call(args: list[str], timeout: float = 15) -> tuple[str | None, str | None]:
     """(stdout, None), or (None, why it failed): e.g. the controller does not answer."""
     try:
-        out = subprocess.run(args, capture_output=True, text=True, timeout=15)
+        out = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
-        return None, f"{args[0]} did not answer within 15 s"
+        return None, f"{args[0]} did not answer within {timeout:g} s"
     except OSError as err:
         return None, f"{args[0]}: {err.strerror or err}"
     if out.returncode:

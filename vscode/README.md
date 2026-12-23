@@ -293,7 +293,8 @@ comma-separated. With `jobrun sbatch --after <slurm job>`, Slurm's own `--depend
 | stopping | ■ | a Slurm job that ended (usually stopped), but whose node still releases it (`squeue`: COMPLETING); becomes its final status once it has left the queue |
 | cancelled | ⊘ | never started: a dependency failed, or stopped while waiting |
 | lost | ⚠ | the supervisor vanished without recording an exit (e.g. reboot) |
-| ended | ○ | a tracked process ended; its exit code is unknown |
+| ended | ○ | a tracked process ended, or a Slurm job left the queue while `sacct` fails; its exit code is unknown |
+| unknown | ? | Slurm answers neither `sacct` nor `squeue`, and the job was never seen before |
 
 ## Changing a running job
 
@@ -487,6 +488,9 @@ nodes show up too.
   when no dashboard is open. For tracked and Slurm jobs, the readers do this.
 - **Readers** (`jobrun ls`, the sidebar every 10 s) work out status and progress: from the pid or heartbeat, from
   `sacct`, and from the log. Finished jobs are cached. One refresh with 300 finished jobs takes about 0.25 s.
+- While `sacct` fails (e.g. the accounting database is down), `squeue` answers instead. `sacct` is tried first at every
+  refresh, so it takes over again within 30 s of coming back. A job that `squeue` no longer lists shows as **ended**
+  until then, and jobs that wait for it (`--after`) keep waiting until its outcome is known.
 - A job whose supervisor disappears without recording an exit (e.g. after a reboot) shows as **lost** instead of
   running forever.
 
