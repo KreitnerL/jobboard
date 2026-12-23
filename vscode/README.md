@@ -217,7 +217,9 @@ ID           STATUS   NAME                  PROGRESS          RATE      ETA     
 
 **Progress of the list** is the newest reading any member reports: a progress bar, a counter or a
 `JOBRUN_PROGRESS done/total` line about the whole list (not summed: every reading is about the same list). A
-member that only reports, and works on no items, joins with `--role monitor`.
+member that only reports, and works on no items, joins with `--role monitor`. Let every worker that can count the
+list report it, not just one: when the only reporter ends before the others, the count stands still. The pool then
+shows the age of its count (`1249/1800 (as of 14:02)`) and an estimated ETA (`~16:26`) from the last known rate.
 
 **Without a reading of the whole list**, workers can print `JOBRUN_ITEM [label]` after each finished item; the
 pool's progress is then the sum of these items out of the pool's `--total`, and the label shows as the worker's last
@@ -230,6 +232,7 @@ item. `--item-regex` counts lines of programs that print no markers.
 | a worker runs | running |
 | a worker fails while others run | running, with a warning (the others take over its items) |
 | a worker's log is still missing or empty 15 minutes after its start (`no_output_s`) | running, with a warning naming the worker and how to stop it |
+| the member that reported the list has ended, and no running one reports it for 15 minutes | running, with a warning and how to add a monitor |
 | list complete, a worker still runs 15 minutes later | running ("finishing"), with a warning naming the worker and how to stop it |
 | all workers ended, list complete | done (with a warning if a worker failed) |
 | all workers ended successfully, items left | done, with a warning: items may be unprocessed, or the count is stale |

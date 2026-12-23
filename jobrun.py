@@ -1172,7 +1172,8 @@ def pool_row(meta: dict, members: list[dict], now: float, stopped: bool = False)
     """A pool's row from its members' rows (and stopped: `jobrun stop` was called on the pool).
 
     Progress is the newest reading of the whole list that any member reports (a progress bar, counter or
-    JOBRUN_PROGRESS line); without one, the sum of the workers' items (JOBRUN_ITEM) out of the pool's total.
+    JOBRUN_PROGRESS line); without one, the sum of the workers' items (JOBRUN_ITEM) out of the pool's total. Once no
+    running member reports the list any more, the count is that of the last reading (count_at) and the ETA an estimate.
     Members with role "monitor" only report progress; all others are workers. The pool runs while any worker runs;
     a worker that fails is a warning, the pool fails only when no worker succeeded or items are left after a
     failure. A pool without members waits for its first worker, at most POOL_EMPTY_S; a stopped one is stopped.
@@ -1190,10 +1191,16 @@ def pool_row(meta: dict, members: list[dict], now: float, stopped: bool = False)
     done, total = (source["done"], source["total"]) if source else (items, meta.get("total"))
     if done is None and total and active:  # a known total but nothing finished yet: 0/N
         done = 0
-    live = source if source and source["status"] in ACTIVE else None
+    # the rate comes from a member that still reports, which need not be the one with the newest reading
+    live = max((r for r in readings if r["status"] in ACTIVE), key=lambda r: r.get("progress_at") or 0, default=None)
     item_rate = sum(r.get("item_rate") or 0 for r in active) or None
     rate = ((live or {}).get("rate_per_s") or item_rate) if active else None
     open_items = bool(total) and done is not None and done < total
+    eta = now + (total - done) / rate if rate and open_items and active else None
+    count_at = source.get("progress_at") if source and active and open_items and not live and not item_rate else None
+    if count_at and source.get("rate_per_s"):  # the last known rate, from the last reading on; none once that has passed
+        eta = count_at + (total - done) / source["rate_per_s"]
+        eta = eta if eta > now else None
     starts = [r["started"] for r in members if r.get("started")]
     started = min(starts) if starts else meta.get("started") or now
     ended = max(r.get("ended") or r.get("started") or now for r in workers) if workers and not active else None
@@ -1240,6 +1247,11 @@ def pool_row(meta: dict, members: list[dict], now: float, stopped: bool = False)
             events.append({"level": "warn", "at": r.get("stalled_at"), "message":
                            f"worker {r['name']} ({worker_where(r)}) may hang: {r['stall_note']}; "
                            f"stop it with `jobrun stop {r['id']}`"})
+    if count_at and limit and now - count_at > limit:
+        events.append({"level": "warn", "at": count_at + limit, "message":
+                       f"the count stands at {done}/{total} since {datetime.fromtimestamp(count_at):%H:%M}: "
+                       f"{source['name']}, which reported it, has ended, and no running worker reports the list; add a "
+                       f"monitor that prints JOBRUN_PROGRESS: `jobrun run --pool {meta['id']} --role monitor -- CMD`"})
     if finishing and limit and progress_at and now - progress_at > limit:
         left = ", ".join(f"{r['name']} ({worker_where(r)}, {r['id']})" for r in active)
         events.append({"level": "warn", "at": progress_at + limit, "message":
@@ -1269,7 +1281,7 @@ def pool_row(meta: dict, members: list[dict], now: float, stopped: bool = False)
         "after": [], "after_names": [], "cmd": "", "status": status, "exit_code": None, "started": started,
         "ended": ended, "elapsed_s": None if status == "waiting" else (ended or now) - started,
         "done": done, "total": total, "fraction": done / total if done is not None and total else None,
-        "rate_per_s": rate, "eta": now + (total - done) / rate if rate and open_items and active else None,
+        "rate_per_s": rate, "eta": eta, "eta_estimated": bool(count_at and eta), "count_at": count_at,
         "last_line": last_line,
         "progress_at": progress_at,
         "step_s": step_s, "idle_s": idle_s if status == "running" else None, "finishing": finishing,
@@ -1315,7 +1327,7 @@ def group_rows(rows: list[dict]) -> list[dict]:
         # summing only makes sense when every member counts the same kind of thing towards a known total
         total = sum(r["total"] for r in jobs) if all(r["total"] for r in jobs) else None
         done = sum(min(r["done"] or 0, r["total"]) for r in jobs) if total else None
-        etas = [r["eta"] for r in active if r["eta"]]
+        slowest = max((r for r in active if r["eta"]), key=lambda r: r["eta"], default={})
         started = min(r["started"] for r in jobs)
         ended = None if active else max(r["ended"] or r["started"] for r in jobs)
         groups.append({
@@ -1324,7 +1336,8 @@ def group_rows(rows: list[dict]) -> list[dict]:
             "counts": {st: sum(r["status"] == st for r in jobs) for st in dict.fromkeys(r["status"] for r in jobs)},
             "fraction": done / total if done is not None and total else None,
             "rate_per_s": sum(r["rate_per_s"] or 0 for r in active) or None,
-            "eta": max(etas) if etas else None, "started": started, "ended": ended,
+            "eta": slowest.get("eta"), "eta_estimated": bool(slowest.get("eta_estimated")),
+            "started": started, "ended": ended,
             "finishing": bool(active) and all(r.get("finishing") for r in active),
             "stalled": any(r.get("stalled") for r in active),
             "degraded": max((r["degraded"] for r in jobs if r.get("degraded")), key=EVENT_LEVELS.index, default=None),
@@ -2955,6 +2968,8 @@ def _fmt_progress(row: dict) -> str:
     if row.get("stage"):
         stage = f"[{row['stage_no']}/{row['stage_of'] or '?'} {row['stage']}] "
     reason = f" ({row['reason']})" if row.get("reason") else ""
+    if row.get("count_at"):  # a pool that nobody reports any more
+        reason = f" (as of {fmt_eta(row['count_at'])}){reason}"
     if row["done"] is None:
         return (stage + reason).strip()
     if row["fraction"] is not None:
@@ -3303,7 +3318,8 @@ def cmd_ls(args) -> int:
     def line(r, job_id, name, where=""):
         worker = bool(r.get("pool"))  # a pool's worker: progress, rate and ETA are the pool's
         table.append((job_id, r["status"], name, fmt_progress(r), "" if worker else fmt_rate(r["rate_per_s"]),
-                      "" if worker else "finishing" if r.get("finishing") else fmt_eta(r["eta"]),
+                      "" if worker else "finishing" if r.get("finishing") else
+                      ("~" if r.get("eta_estimated") else "") + fmt_eta(r["eta"]),
                       "" if worker else fmt_idle(r),
                       fmt_duration(r["elapsed_s"]), where))
 

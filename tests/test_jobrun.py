@@ -1604,6 +1604,30 @@ def test_no_output_note_for_a_missing_log(tmp_path, monkeypatch):
     assert jobrun_module.no_output_note(meta, started=1000.0, now=1e9) == (None, None)
 
 
+def test_pool_keeps_an_eta_when_the_member_with_the_newest_reading_ends():
+    ended = member("a", "done", done=50, total=100, progress_at=300.0, rate_per_s=0.5)
+    reports = member("b", done=49, total=100, progress_at=290.0, rate_per_s=0.25)
+    row = jobrun_module.pool_row(POOL, [ended, reports], now=310.0)
+    assert (row["done"], row["rate_per_s"], row["eta"]) == (50, 0.25, 310.0 + 50 / 0.25)
+    assert not row["eta_estimated"] and row["count_at"] is None
+
+
+def test_pool_whose_only_reporter_ended_shows_the_age_of_its_count(monkeypatch):
+    monkeypatch.setenv("JOBRUN_NO_OUTPUT_S", "600")
+    ended = member("a", "done", done=60, total=100, progress_at=1000.0, rate_per_s=0.02)
+    silent = member("b", total=100)
+    row = jobrun_module.pool_row(POOL, [ended, silent], now=1100.0)
+    assert (row["status"], row["rate_per_s"], row["count_at"]) == ("running", None, 1000.0)
+    assert row["eta"] == 1000.0 + 40 / 0.02 and row["eta_estimated"] and not row["events"]
+    assert "60/100 (as of " in jobrun_module.fmt_progress(row)
+    row = jobrun_module.pool_row(POOL, [ended, silent], now=1700.0)  # long enough to be worth a warning
+    assert row["events"][-1]["at"] == 1600.0 and "--pool pool-1 --role monitor" in row["events"][-1]["message"]
+    assert jobrun_module.pool_row(POOL, [ended, silent], now=3100.0)["eta"] is None  # the estimate has passed
+    monitor = member("m", role="monitor", done=80, total=100, progress_at=1690.0, rate_per_s=0.1)
+    row = jobrun_module.pool_row(POOL, [ended, silent, monitor], now=1700.0)
+    assert (row["done"], row["eta"], row["count_at"], row["events"]) == (80, 1700.0 + 20 / 0.1, None, [])
+
+
 def test_pool_flags_a_silent_worker_and_one_left_running_after_the_list(monkeypatch):
     monkeypatch.setenv("JOBRUN_NO_OUTPUT_S", "600")
     busy = member("a", done=40, total=100, progress_at=1000.0)

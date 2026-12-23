@@ -245,12 +245,12 @@ function describe(job, jobs = [], part = 'all') {
   if (ACTIVE.has(job.status)) {
     cut = parts.length;
     const show = new Set(config().get('rowDetails') || ['rate', 'eta', 'lastStep', 'elapsed']);
-    if (job.fraction != null) parts.push(`${bar(job.fraction)} ${Math.round(job.fraction * 100)}%`, `${count(job.done)}/${count(job.total)}`);
+    if (job.fraction != null) parts.push(`${bar(job.fraction)} ${Math.round(job.fraction * 100)}%`, `${count(job.done)}/${count(job.total)}${job.count_at ? ` (as of ${clock(job.count_at)})` : ''}`);
     else if (job.done != null) parts.push(`${count(job.done)} done`);
     else parts.push(job.status);
     if (job.rate_per_s && !job.finishing && show.has('rate')) parts.push(rate(job.rate_per_s));
     if (job.finishing) parts.push('finishing');
-    else if (job.eta && show.has('eta')) parts.push(eta(job.eta));
+    else if (job.eta && show.has('eta')) parts.push(`${eta(job.eta)}${job.eta_estimated ? ' (estimate)' : ''}`);
     if (job.idle_s != null && (show.has('lastStep') || job.stalled)) parts.push(lastStep(job));
     else if (job.stalled && job.stall_note) parts.push(`⚠ ${job.stall_note}`);
     if (show.has('elapsed')) parts.push(duration(job.elapsed_s));
@@ -291,7 +291,7 @@ function detailRows(job) {
     ['id', job.id], ['where', where], ['started', job.started && new Date(job.started * 1000).toLocaleString()],
     ['ended', job.ended && new Date(job.ended * 1000).toLocaleString()], ['elapsed', duration(job.elapsed_s)],
     ['progress', job.done != null ? `${job.done}${job.total ? ` / ${job.total}` : ''}` : ''],
-    ['rate', rate(job.rate_per_s)], ['ETA', job.eta && new Date(job.eta * 1000).toLocaleString()],
+    ['rate', rate(job.rate_per_s)], ['ETA', job.eta && `${new Date(job.eta * 1000).toLocaleString()}${job.eta_estimated ? ' (estimate from the last known rate)' : ''}`],
     ['last progress', job.progress_at && `${new Date(job.progress_at * 1000).toLocaleString()} (${duration(Date.now() / 1000 - job.progress_at)} ago)`],
     ['average step', job.step_s && duration(job.step_s)],
     ['cwd', job.cwd], ['log', job.log], ['log size', logNote(job)],

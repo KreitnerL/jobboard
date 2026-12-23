@@ -30,8 +30,10 @@ registered, its progress bar shows, and a watch is armed.**
    - Several workers (local and/or Slurm) working through one shared list: a **pool**, each worker launched with
      `--pool "<list> <date>"`. The pool is one row with one bar for the whole list, read from
      `JOBRUN_PROGRESS done/total` lines about the whole list, or from workers printing `JOBRUN_ITEM <label>` per
-     finished item, counted against `jobrun pool NAME --total N`. `--after`, `wait --any` and `stop` on the pool act
-     on all its workers. A pool that ends "done" with items left: check the list before the next step.
+     finished item, counted against `jobrun pool NAME --total N`. Let every worker print the whole-list line, Slurm
+     workers too, not only one: once the only reporter ends, the count stands still. If the workers cannot, add a
+     member that only reports: `jobrun run --pool NAME --role monitor -- CMD`. `--after`, `wait --any` and `stop` on
+     the pool act on all its workers. A pool that ends "done" with items left: check the list before the next step.
 5. Before jobs that need many cores, much RAM or a GPU, check `jobrun res` (use and reservations per node and job);
    to pick a Slurm node, `jobrun cluster [-j]`. Give each job outside Slurm a budget when its size is known: the
    program prints `JOBRUN_BUDGET cpus=N mem=96G gpus=1` (any subset), or pass `--cpus/--mem/--gpus` at launch.
