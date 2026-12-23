@@ -298,7 +298,8 @@ def test_supervisor_survives_registry_removal(jobrun):
     jobrun("run", "--name", "survivor", "--", "sleep", "1.5")
     row = wait_for(jobrun, "survivor", "running")
     supervisor = json.loads((jobrun.home / "jobs" / f"{row['id']}.json").read_text())["supervisor_pid"]
-    shutil.rmtree(jobrun.home)
+    # renamed first: the supervisor may write a file while rmtree empties the folder, which then fails
+    shutil.rmtree(jobrun.home.rename(jobrun.home.with_name("removed")))
     time.sleep(1)
     assert jobrun_module.pid_alive(row["pid"])  # the command keeps running under its supervisor
     time.sleep(1.5)
