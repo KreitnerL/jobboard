@@ -687,6 +687,12 @@ class JobsProvider {
     this.saveMoved();
   }
 
+  // The jobs' own place again, e.g. after "Move Back to Running".
+  unmove(ids) {
+    for (const id of ids) this.moved.delete(id);
+    this.saveMoved(new Set(ids));
+  }
+
   // The global state gets this window's moves on top of what other windows saved meanwhile.
   saveMoved(drop = new Set()) {
     const ids = new Set([...(this.state.get(MOVED_KEY) || []), ...this.moved].filter(id => !drop.has(id)));
@@ -735,7 +741,7 @@ class JobsProvider {
         if (logNote(job) && !before.log && events.has('logTrimmed')) withLog(vscode.window.showInformationMessage, `${label}: log ${logNote(job)}`, job);
         continue;
       }
-      if (ACTIVE.has(before.status) && !ACTIVE.has(job.status) && events.has(EVENT[job.status])
+      if (ACTIVE.has(before.status) && !ACTIVE.has(job.status) && events.has(EVENT[job.status]) && !job.closed
           && !(job.group && job.status === 'done')) {
         const outcome = job.reason ? `${job.status}: ${job.reason}` : job.status;
         withLog(job.status === 'done' ? vscode.window.showInformationMessage : vscode.window.showWarningMessage,
@@ -1056,7 +1062,7 @@ function jobItem(job, jobs = [], idPrefix = '') {
   if (job.kind === 'pool' && job.incomplete) item.iconPath = new vscode.ThemeIcon('warning', new vscode.ThemeColor('charts.yellow'));
   // a pool no job has joined runs nothing: it can be removed at once
   const empty = job.kind === 'pool' && !(job.workers || []).length && !(job.monitors || []).length;
-  item.contextValue = `${job.kind === 'pool' ? 'pool' : 'job'}-${ACTIVE.has(job.status) && !empty ? 'active' : 'finished'}`;
+  item.contextValue = `${job.kind === 'pool' ? 'pool' : 'job'}-${ACTIVE.has(job.status) && !empty ? 'active' : 'finished'}${job.closed ? '-closed' : ''}`;
   // a finished job in a running group's or pool's row, or a running pool with such workers: "Move to Finished"
   if (movableNow.jobs.has(job.id) || (item.contextValue === 'pool-active' && movableNow.owners.has(`pool:${job.id}`))) {
     item.contextValue += '-movable';
@@ -2478,7 +2484,35 @@ function activate(context) {
       const choice = await vscode.window.showWarningMessage(`Stop ${what}?`, { modal: true }, 'Stop', 'Kill now');
       if (choice) run(['stop', item.job.id, ...(choice === 'Kill now' ? ['--force'] : [])], `Stopped ${item.job.name}`);
     }),
-    vscode.commands.registerCommand('jobboard.remove', item => {
+    // For entries that are active only on the board, e.g. when Slurm no longer reports how a job ended.
+    vscode.commands.registerCommand('jobboard.close', async item => {
+      const { group, job } = item;
+      const jobs = provider.jobs.filter(other => other.kind !== 'pool' && ACTIVE.has(other.status) && (group
+        ? other.group === group.name || provider.jobs.some(pool => pool.id === other.pool && pool.group === group.name)
+        : other.id === job.id || other.pool === job.id));
+      if (!jobs.length) return;
+      const live = jobs.filter(other => other.status !== 'unknown').length;
+      const detail = (live ? `${live === jobs.length ? '' : `${live} of ${jobs.length} jobs: `}jobrun still sees ${live === 1 ? 'it' : 'them'} as active. ` : '')
+        + 'This only changes the list: nothing is stopped. If the real outcome becomes known, it is shown instead.';
+      const choice = await vscode.window.showWarningMessage(`Move "${(group || job).name}" to Finished?`, { modal: true, detail }, 'Move to Finished');
+      if (!choice) return;
+      const owned = jobs.filter(other => provider.runningOwner(other)).map(other => other.id);
+      await run(['close', ...jobs.map(other => other.id)], `Moved ${(group || job).name} to Finished`);
+      if (owned.length && job) provider.moveToFinished(owned);
+    }),
+    vscode.commands.registerCommand('jobboard.reopen', item => {
+      const ids = provider.jobs.filter(job => job.closed && job.kind !== 'pool' && (job.id === item.job.id || job.pool === item.job.id)).map(job => job.id);
+      provider.unmove(ids);
+      return run(['close', '--undo', ...ids], `Moved ${item.job.name} back`);
+    }),
+    vscode.commands.registerCommand('jobboard.remove', async item => {
+      if (item.job.closed && item.job.closed !== 'unknown') {
+        const choice = await vscode.window.showWarningMessage(`"${item.job.name}" may still run. Remove it from the list anyway?`,
+          { modal: true, detail: 'It is not stopped, but the log that jobrun writes for it is deleted.' }, 'Remove');
+        if (!choice) return;
+        provider.drop(job => job.id === item.job.id || job.pool === item.job.id);
+        return run(['rm', '--force', item.job.id]);
+      }
       provider.drop(job => job.id === item.job.id || (job.pool === item.job.id && !ACTIVE.has(job.status)));
       return run(['rm', item.job.id]);
     }),

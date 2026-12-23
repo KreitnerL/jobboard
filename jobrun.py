@@ -7,6 +7,7 @@ The registry is a directory of small files ($JOBRUN_HOME, default ~/.jobs):
     jobs/<id>.exit.json   exit code and end time, written by the supervisor
     jobs/<id>.hb          heartbeat, touched by the supervisor while the command runs
     jobs/<id>.stopped     marker written by `jobrun stop`
+    jobs/<id>.closed      marker written by `jobrun close`: shown as ended although no end is known
     jobs/<id>.state.json  the last rate and the cached final row, written by readers
     hosts/<host>.json     the last resource sample of that host (`jobrun res`), the baseline for the next mean
     logs/<id>.log         default log of supervised commands
@@ -564,7 +565,7 @@ def wait_for_dependencies(job_id: str) -> str | None:
                 status = (removed.get(failed) or {}).get("status")
                 return f"dependency {failed} was removed" + (f" ({status})" if status else "")
         rows = snapshots([m for m in deps if m])
-        # an outcome that is unknown only while sacct fails neither starts nor cancels the job
+        # an outcome that is not known yet (sacct fails, or closed by hand) neither starts nor cancels the job
         bad = next((r for r in rows if r["status"] not in ACTIVE and r["status"] != "done" and not r["provisional"]), None)
         if bad:
             return f"dependency {bad['name']}: {bad['status']}"
@@ -1083,7 +1084,21 @@ def snapshot(meta: dict, slurm: dict) -> dict:
         write_json(state_path, state)
     except OSError:
         pass
+    # `jobrun close`: shown as ended by the user's word, until the job itself reports how it ended
+    closed = _mtime(_file(job_id, ".closed")) if status in ACTIVE else None
+    row["closed"] = status if closed else None
+    if closed:
+        row.update(status="ended", ended=closed, provisional=True, reason=f"moved to finished by hand, was {status}",
+                   elapsed_s=None if row["elapsed_s"] is None else max(0.0, closed - started), eta=None, rate_per_s=None,
+                   idle_s=None, step_s=None, stalled=False, stall_note=None, stalled_at=None, finishing=False,
+                   item_rate=None, item_idle_s=None, item_stalled=False,
+                   stages=stage_rows(meta, stages, "ended", closed))
     return row
+
+
+def may_run(row: dict) -> bool:
+    """Whether the job may still be running: active, or closed by hand while it was seen running or waiting."""
+    return row["status"] in ACTIVE or row.get("closed") in ("starting", "waiting", "running")
 
 
 def snapshots(metas: list[dict]) -> list[dict]:
@@ -1113,6 +1128,7 @@ def snapshots(metas: list[dict]) -> list[dict]:
             row.setdefault(key, None)
         row.setdefault("item_stalled", False)
         row.setdefault("provisional", False)
+        row.setdefault("closed", None)
         row.setdefault("stall_note", None)
         row.setdefault("stalled_at", None)
         deps = [d for d in (by_id.get(dep) or snapshot_or_none(dep, slurm) for dep in row["after"]) if d]
@@ -1259,6 +1275,9 @@ def pool_row(meta: dict, members: list[dict], now: float, stopped: bool = False)
         "step_s": step_s, "idle_s": idle_s if status == "running" else None, "finishing": finishing,
         "stage": None, "stage_no": None, "stage_of": None, "stages": [], "reason": reason,
         "provisional": not active and any(r.get("provisional") for r in workers),
+        # closed by hand (see snapshot): the state of a worker that may still run, if any
+        "closed": None if active else min((r["closed"] for r in workers if r.get("closed")),
+                                          key=lambda was: was == "unknown", default=None),
         "stalled": stalled and status == "running" and not finishing,
         "stall_note": (live or {}).get("stall_note") if stalled and status == "running" and not finishing else None,
         "events": events[-5:], "event_count": hidden + len(events),
@@ -3521,14 +3540,15 @@ def cmd_stop(args) -> int:
     """SIGTERM every selected job at once, then one shared grace period before SIGKILL."""
     rc, local = 0, []
     for meta, row in zip(metas := select(args, workers=True), snapshots(metas)):
-        if row["status"] not in ACTIVE:
-            print(f"{meta['id']} is not running ({row['status']})")
+        status = row.get("closed") or row["status"]  # a job closed by hand may still run
+        if status not in ACTIVE:
+            print(f"{meta['id']} is not running ({status})")
             continue
         _file(meta["id"], ".stopped").touch()
         if meta.get("kind") == "pool":  # its workers follow in metas
             print(f"stopping pool {meta['id']}  {meta.get('name')}")
             continue
-        if row["status"] == "waiting" and meta.get("kind") == "process":  # only the supervisor exists yet
+        if status == "waiting" and meta.get("kind") == "process":  # only the supervisor exists yet
             meta = {**meta, "pid": meta.get("supervisor_pid"), "pgid": None, "proc_start": None}
         if meta.get("kind") == "slurm" or (meta.get("slurm_id") and meta.get("host") != HOST):
             cmd = ["scancel", str(meta["slurm_id"])]
@@ -3556,6 +3576,27 @@ def cmd_stop(args) -> int:
             except ProcessLookupError:
                 pass
     return rc
+
+
+def cmd_close(args) -> int:
+    """Show active jobs as ended, for entries whose job is gone although the board still lists it as active. The job
+    itself is not touched; its real outcome replaces the mark as soon as it is known. --undo removes the mark."""
+    for meta, row in zip(metas := select(args, workers=True), snapshots(metas)):
+        marker = _file(meta["id"], ".closed")
+        if meta.get("kind") == "pool":  # its status follows from its workers, which are in metas
+            if not row.get("workers"):
+                print(f"{meta['id']} is a pool without workers; remove it with `jobrun rm {meta['id']}`")
+        elif args.undo:
+            if row.get("closed"):
+                print(f"reopened {meta['id']}  {meta.get('name')} ({row['closed']})")
+            marker.unlink(missing_ok=True)
+        elif row["status"] in ACTIVE:
+            marker.touch()
+            note = "" if row["status"] == "unknown" else f"; if it still runs, `jobrun stop {meta['id']}` stops it"
+            print(f"closed {meta['id']}  {meta.get('name')} (was {row['status']}{note})")
+        else:
+            print(f"{meta['id']} has already ended ({row['status']})")
+    return 0
 
 
 def _caller() -> str:
@@ -3603,7 +3644,7 @@ def remove(meta: dict, keep_log: bool = False, row: dict | None = None, why: str
     """Drop a job from the registry, with the log if jobrun wrote it; logs it only read are kept. Every removal is
     recorded in removed.log with the job's row (status, end), why (the jobrun command) and the calling process."""
     record_removal(meta, row, why)
-    for suffix in (".json", ".exit.json", ".hb", ".stopped", ".state.json", ".trim"):
+    for suffix in (".json", ".exit.json", ".hb", ".stopped", ".closed", ".state.json", ".trim"):
         _file(meta["id"], suffix).unlink(missing_ok=True)
     for scan in JOBS.glob(f"{meta['id']}.scan*.json"):
         scan.unlink(missing_ok=True)
@@ -3615,8 +3656,8 @@ def remove(meta: dict, keep_log: bool = False, row: dict | None = None, why: str
 def cmd_rm(args) -> int:
     for meta, row in zip(metas := select(args, missing_ok=True, workers=True), snapshots(metas)):
         empty_pool = row.get("kind") == "pool" and not row.get("workers") and not row.get("monitors")
-        if row["status"] in ACTIVE and not args.force and not empty_pool:  # an empty pool has nothing to stop
-            print(f"{meta['id']} is {row['status']}; stop it first or pass --force", file=sys.stderr)
+        if may_run(row) and not args.force and not empty_pool:  # an empty pool has nothing to stop
+            print(f"{meta['id']} is {row.get('closed') or row['status']}; stop it first or pass --force", file=sys.stderr)
             continue
         remove(meta, args.keep_log, row, "rm" + (" --force" if args.force else ""))
         print(f"removed {meta['id']}  {meta.get('name')}")
@@ -3628,7 +3669,7 @@ def clean(days: float, why: str = "clean") -> int:
     metas = load_jobs()
     removed = 0
     for meta, row in zip(metas, snapshots(metas)):
-        if row["status"] not in ACTIVE and not visible(row, days):
+        if not may_run(row) and not visible(row, days):
             remove(meta, row=row, why=f"{why} --days {days:g}")
             removed += 1
     return removed
@@ -3994,6 +4035,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--force", action="store_true", help="SIGKILL right away")
     p.add_argument("--grace", type=float, default=10)
     p.set_defaults(func=cmd_stop)
+
+    p = sub.add_parser("close", help="show active jobs as ended, without touching them (for entries stuck on the board)")
+    p.add_argument("ids", nargs="*")
+    p.add_argument("--group", help="all jobs of this group")
+    p.add_argument("--undo", action="store_true", help="show them with their real status again")
+    p.set_defaults(func=cmd_close)
 
     p = sub.add_parser("rm", help="remove jobs from the registry, with the logs jobrun wrote")
     p.add_argument("ids", nargs="*")

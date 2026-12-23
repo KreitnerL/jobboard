@@ -1721,3 +1721,56 @@ def test_sacct_takes_over_again_and_dependents_wait_for_it(jobrun, tmp_path, mon
     row = refresh()["train"]
     assert row["status"] == "done" and not row["provisional"] and row["reason"] is None
     assert wait_for(jobrun, "follow", "done")["exit_code"] == 0
+
+
+def test_closed_job_is_shown_as_ended_but_keeps_running(jobrun):
+    jobrun("run", "--name", "stuck", "--", "echo '[3/10]'; sleep 60")
+    job_id = wait_for(jobrun, "stuck", "running")["id"]
+    jobrun("run", "--name", "follow", "--after", "stuck", "--", "true")
+    assert "still runs" in jobrun("close", job_id).stdout
+    row = rows(jobrun)["stuck"]
+    assert (row["status"], row["closed"], row["eta"], row["stalled"]) == ("ended", "running", None, False)
+    assert "by hand" in row["reason"] and row["ended"]
+    assert jobrun_module.pid_alive(row["pid"])  # only the list changed
+    # it may still write its log: neither clean nor a plain rm deletes it
+    jobrun("clean", "--days", "0")
+    assert "--force" in jobrun("rm", job_id).stderr
+    assert "stuck" in rows(jobrun) and Path(row["log"]).exists()
+
+    jobrun("close", "--undo", job_id)
+    row = rows(jobrun)["stuck"]
+    assert (row["status"], row["closed"], row["reason"]) == ("running", None, None)
+
+    jobrun("close", job_id)
+    assert rows(jobrun)["follow"]["status"] == "waiting"  # neither started nor cancelled
+    jobrun("stop", job_id)  # a closed job can still be stopped, and its real end replaces the mark
+    row = wait_for(jobrun, "stuck", "stopped")
+    assert row["closed"] is None and not row["provisional"]
+
+
+def test_closing_a_pool_closes_its_workers(jobrun):
+    jobrun("run", "--name", "w1", "--pool", "list", "--", "sleep 60")
+    jobrun("run", "--name", "w2", "--pool", "list", "--", "sleep 60")
+    wait_for(jobrun, "w1", "running"), wait_for(jobrun, "w2", "running")
+    jobrun("close", "w1")
+    assert rows(jobrun)["list"]["status"] == "running" and rows(jobrun)["list"]["closed"] is None
+    jobrun("close", "list")
+    now = rows(jobrun)
+    assert [now[n]["status"] for n in ("w1", "w2", "list")] == ["ended"] * 3 and now["list"]["closed"] == "running"
+    jobrun("close", "--undo", "list")
+    assert [rows(jobrun)[n]["status"] for n in ("w1", "w2", "list")] == ["running"] * 3
+
+
+def test_closed_unknown_job_can_be_cleared(jobrun, monkeypatch):
+    monkeypatch.setattr(jobrun_module, "JOBS", jobrun.home / "jobs")
+    jobrun_module.JOBS.mkdir(parents=True)
+    # a tracked process of another machine: its state is never known here
+    jobrun_module.write_json(jobrun_module._file("x1", ".json"), {
+        "id": "x1", "name": "elsewhere", "kind": "pid", "pid": 1, "host": "another-host", "started": time.time() - 60})
+    assert rows(jobrun)["elsewhere"]["status"] == "unknown"
+    jobrun("clean", "--days", "0")
+    assert "elsewhere" in rows(jobrun)
+    jobrun("close", "x1")
+    assert rows(jobrun)["elsewhere"]["closed"] == "unknown"
+    jobrun("clean", "--days", "0")
+    assert rows(jobrun) == {} and not list(jobrun_module.JOBS.glob("x1.*"))

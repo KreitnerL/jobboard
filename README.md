@@ -294,7 +294,7 @@ comma-separated. With `jobrun sbatch --after <slurm job>`, Slurm's own `--depend
 | stopping | ■ | a Slurm job that ended (usually stopped), but whose node still releases it (`squeue`: COMPLETING); becomes its final status once it has left the queue |
 | cancelled | ⊘ | never started: a dependency failed, or stopped while waiting |
 | lost | ⚠ | the supervisor vanished without recording an exit (e.g. reboot) |
-| ended | ○ | a tracked process ended, or a Slurm job left the queue while `sacct` fails; its exit code is unknown |
+| ended | ○ | a tracked process ended, a Slurm job left the queue while `sacct` fails, or the job was moved to finished by hand; its exit code is unknown |
 | unknown | ? | Slurm answers neither `sacct` nor `squeue`, and the job was never seen before |
 
 ## Changing a running job
@@ -457,6 +457,7 @@ a sensible progress unit, declares the job's CPU budget, checks `jobrun res` bef
 | `show ID` · `log ID [-f]` | Details as JSON · tail the log |
 | `wait [--any] ID` / `--group G` | Block until all have ended; `--any`: until one ends, reports a `JOBRUN_EVENT` or stalls |
 | `stop ID` / `--group G` | SIGTERM to the whole process tree, then SIGKILL after 10 s; `scancel` for Slurm |
+| `close ID` / `--group G` `[--undo]` | Show an active job as ended without touching it, for entries stuck on the board; `--undo` takes it back |
 | `edit ID [options]` | Change name, group, `--after`, stages or progress settings, also while running |
 | `rm ID` · `clean [--days 7]` | Remove from the list (with the logs jobrun wrote) |
 | `config [KEY[=VALUE]]` | Show or change the [settings](#settings) |
